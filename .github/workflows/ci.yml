@@ -28,7 +28,6 @@ jobs:
         run: bundle exec rubocop --format progress
 
   test:
-    needs: [lint]
     name: Specs - Ruby ${{ matrix.ruby }}, Patron ${{ matrix.patron || 'release' }}
     runs-on: ubuntu-latest
     strategy:
@@ -61,7 +60,6 @@ jobs:
         run: bundle exec rspec
 
   faraday-integration:
-    needs: [lint]
     name: Faraday's integration specs, Patron ${{ matrix.patron || 'release' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
