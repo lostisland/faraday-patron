@@ -508,10 +508,30 @@ RSpec.describe Faraday::Adapter::Patron do
       end
 
       it 'rejects a certificate the store does not vouch for, without sending the request', :next_patron do
-        expect_any_instance_of(Patron::Session).not_to receive(:handle_request)
-        conn = connection(https_url, ssl: { cert_store: OpenSSL::X509::Store.new })
+        # A TLS server that records whatever the client sends once the handshake is done
+        context = OpenSSL::SSL::SSLContext.new
+        context.cert = OpenSSL::X509::Certificate.new(File.read(ca_file))
+        context.key = OpenSSL::PKey.read(File.read(File.join(certs, 'privkey.pem')))
+        server = OpenSSL::SSL::SSLServer.new(TCPServer.new('127.0.0.1', 0), context)
+        received = Queue.new
+        thread = Thread.new do
+          conn = server.accept
+          received << (conn.read_nonblock(1, exception: false) || '')
+          sleep 0.2
+          received << (conn.read_nonblock(1024, exception: false) || '')
+        rescue StandardError
+          nil
+        ensure
+          conn&.close
+        end
 
-        expect { conn.get('/test') }.to raise_error(Faraday::SSLError, /cert_store/)
+        url = "https://localhost:#{server.to_io.addr[1]}"
+        expect { connection(url, ssl: { cert_store: OpenSSL::X509::Store.new }).get('/test') }
+          .to raise_error(Faraday::SSLError) { |e| expect(e.wrapped_exception).to be_a(Patron::CertificateVerificationError) }
+        thread.join(2)
+        expect(Array.new(received.size) { received.pop }.grep(/GET/)).to be_empty
+      ensure
+        server&.close
       end
 
       it 'does not trust what libcurl trusts by default instead', :next_patron do
