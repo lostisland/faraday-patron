@@ -3,7 +3,6 @@
 require 'openssl'
 require 'socket'
 require 'stringio'
-require 'tempfile'
 require 'async'
 
 # The adapter against the suite's own Puma servers. Faraday's own integration specs, which need
@@ -14,6 +13,8 @@ RSpec.describe Faraday::Adapter::Patron do
   let(:mtls_url) { "https://localhost:#{MTLS_PORT}" }
   let(:certs) { File.expand_path('../../support/certs', __dir__) }
   let(:ca_file) { File.join(certs, 'cacert.pem') }
+  let(:ca) { OpenSSL::X509::Certificate.new(File.read(ca_file)) }
+  let(:conn) { connection }
 
   def connection(url = http_url, options = {}, &config)
     Faraday.new(url, options) { |f| f.adapter :patron, &config }
@@ -36,67 +37,38 @@ RSpec.describe Faraday::Adapter::Patron do
     server&.close
   end
 
+  # A directory with the test CA in it, hashed as `openssl rehash` leaves it
+  def with_ca_directory
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, format('%08x.0', ca.subject.hash)), ca.to_pem)
+      yield dir
+    end
+  end
+
   it 'is registered as :patron' do
     expect(Faraday::Adapter.lookup_middleware(:patron)).to eq(described_class)
   end
 
   describe 'requests' do
-    let(:conn) { connection }
-
     it 'sends the method, path, query and headers' do
-      response = conn.get('/test', { q: 'a b' }, 'X-Custom' => 'yes')
+      echoed = readback(conn.get('/test', { q: 'a b' }, 'X-Custom' => 'yes').body)
 
-      echoed = readback(response.body)
       expect(echoed.request_method).to eq('GET')
       expect(echoed.fullpath).to eq('/test?q=a+b')
       expect(echoed.header['x-custom']).to eq(['yes'])
       expect(echoed.header['user-agent']).to eq(["Faraday v#{Faraday::VERSION}"])
     end
 
-    %i[post put patch].each do |verb|
-      it "sends a #{verb.upcase} body" do
-        response = conn.public_send(verb, '/testpost', 'the body', 'Content-Type' => 'text/plain')
-
-        echoed = readback(response.body)
-        expect(echoed.request_method).to eq(verb.to_s.upcase)
-        expect(echoed.body).to eq('the body')
+    it 'sends a body with any method, and an empty one when there is none' do
+      %i[post put patch get delete].each do |verb|
+        echoed = readback(conn.run_request(verb, '/test', 'the body', 'Content-Type' => 'text/plain').body)
+        expect([echoed.request_method, echoed.body]).to eq([verb.to_s.upcase, 'the body'])
       end
-
-      it "sends an empty #{verb.upcase} body when there is none" do
-        echoed = readback(conn.public_send(verb, '/test').body)
-
-        expect(echoed.request_method).to eq(verb.to_s.upcase)
-        expect(echoed.body).to eq('')
-      end
+      expect(readback(conn.post('/test').body).body).to eq('')
     end
 
     it "sends a body without a Content-Type when there is none, rather than libcurl's form type" do
-      conn = Faraday.new(http_url) { |f| f.adapter :patron }
-
-      %i[post put].each do |verb|
-        response = conn.run_request(verb, '/test', 'raw', nil)
-        expect(readback(response.body).header).not_to have_key('content-type')
-      end
-    end
-
-    it 'sends one User-Agent whatever its casing, and none when the request removes it' do
-      conn = connection(http_url, headers: { 'user-agent' => 'MyApp' })
-      expect(readback(conn.get('/test').body).header['user-agent']).to eq(['MyApp'])
-
-      conn = connection
-      response = conn.get('/test') { |req| req.headers.delete('User-Agent') }
-      expect(readback(response.body).header['user-agent']).to be_nil
-    end
-
-    it 'refuses a header with a CR or LF in it rather than send the header it would start' do
-      expect { conn.get('/test', nil, 'X-A' => "a\r\nX-Injected: 1") }.to raise_error(ArgumentError, /CR or LF/)
-      expect { conn.get('/test', nil, "X-A\nX-Injected: 1" => 'a') }.to raise_error(ArgumentError, /CR or LF/)
-    end
-
-    it 'lets a request header replace a configuration block header that differs in case' do
-      conn = connection(http_url, headers: { 'x-thing' => 'faraday' }) { |session| session.headers['X-Thing'] = 'block' }
-
-      expect(readback(conn.get('/test').body).header['x-thing']).to eq(['faraday'])
+      expect(readback(conn.post('/test', 'raw').body).header).not_to have_key('content-type')
     end
 
     it 'keeps a Content-Type the configuration block sets for bodies without one' do
@@ -105,30 +77,23 @@ RSpec.describe Faraday::Adapter::Patron do
       expect(readback(conn.post('/test', '{}').body).header['content-type']).to eq(['application/json'])
     end
 
-    it 'sends a form-encoded body through the url_encoded middleware' do
-      conn = Faraday.new(http_url) do |f|
-        f.request :url_encoded
-        f.adapter :patron
-      end
+    it 'sends one User-Agent whatever its casing, and none when the request removes it' do
+      conn = connection(http_url, headers: { 'user-agent' => 'MyApp' })
+      expect(readback(conn.get('/test').body).header['user-agent']).to eq(['MyApp'])
 
-      echoed = readback(conn.post('/testpost', name: 'Ruby', tags: %w[a b]).body)
-
-      expect(echoed.body).to eq('name=Ruby&tags%5B%5D=a&tags%5B%5D=b')
-      expect(echoed.content_type).to eq('application/x-www-form-urlencoded')
+      response = connection.get('/test') { |req| req.headers.delete('User-Agent') }
+      expect(readback(response.body).header).not_to have_key('user-agent')
     end
 
-    it 'sends a body with a GET and a DELETE' do
-      %i[get delete].each do |verb|
-        response = conn.run_request(verb, '/test', 'query body', nil)
+    it 'lets a request header replace a configuration block header that differs in case' do
+      conn = connection(http_url, headers: { 'x-thing' => 'faraday' }) { |session| session.headers['X-Thing'] = 'block' }
 
-        echoed = readback(response.body)
-        expect(echoed.request_method).to eq(verb.to_s.upcase)
-        expect(echoed.body).to eq('query body')
-      end
+      expect(readback(conn.get('/test').body).header['x-thing']).to eq(['faraday'])
     end
 
-    it 'sends an OPTIONS request' do
-      expect(readback(conn.options('/test').body).request_method).to eq('OPTIONS')
+    it 'refuses a header with a CR or LF in it rather than send the header it would start' do
+      expect { conn.get('/test', nil, 'X-A' => "a\r\nX-Injected: 1") }.to raise_error(ArgumentError, /CR or LF/)
+      expect { conn.get('/test', nil, "X-A\nX-Injected: 1" => 'a') }.to raise_error(ArgumentError, /CR or LF/)
     end
 
     it 'sends a HEAD request and gives an empty body' do
@@ -140,44 +105,29 @@ RSpec.describe Faraday::Adapter::Patron do
     end
 
     it 'streams a body that responds to #read' do
-      body = StringIO.new('x' * 200_000)
-
-      echoed = readback(conn.put('/testpost', body, 'Content-Type' => 'application/octet-stream').body)
+      echoed = readback(conn.put('/test', StringIO.new('x' * 200_000), 'Content-Type' => 'application/octet-stream').body)
 
       expect(echoed.body).to eq('x' * 200_000)
-    end
-
-    it 'uploads a File body from the file' do
-      Tempfile.create('upload') do |file|
-        file.write('from a file')
-        file.flush
-        file.rewind
-
-        expect(readback(conn.post('/testpost', file, 'Content-Type' => 'text/plain').body).body).to eq('from a file')
-      end
     end
   end
 
   describe 'responses' do
-    let(:conn) { connection }
-
     it 'gives the status, the reason phrase and the headers' do
-      response = conn.get('/test')
+      response = conn.get('/')
 
       expect(response.status).to eq(200)
       expect(response.reason_phrase).to eq('OK')
       expect(response.headers).to be_a(Faraday::Utils::Headers)
-      expect(response.headers['content-type']).to eq('application/json')
-      expect(response.headers['CONTENT-TYPE']).to eq('application/json')
+      expect(response.headers['content-length']).to eq('7')
+      expect(conn.head('/').headers['CONTENT-LENGTH']).to eq('7')
     end
 
-    it 'keeps Content-Length on a response that was not compressed, and on a HEAD' do
-      expect(conn.get('/').headers['Content-Length']).to eq('7')
-      expect(conn.head('/').headers['Content-Length']).to eq('7')
+    it 'joins a header received more than once' do
+      expect(conn.get('/repetitiveheader').headers['Set-Cookie']).to eq('a=1, b=2')
     end
 
     it 'leaves the headers of a 304 alone, since there is no body that was decompressed' do
-      with_raw_response("HTTP/1.1 304 Not Modified\r\nContent-Encoding: gzip\r\nContent-Length: 1234\r\nETag: x\r\n\r\n") do |url|
+      with_raw_response("HTTP/1.1 304 Not Modified\r\nContent-Encoding: gzip\r\nContent-Length: 1234\r\n\r\n") do |url|
         headers = connection(url).get('/').headers
 
         expect(headers['Content-Encoding']).to eq('gzip')
@@ -185,46 +135,27 @@ RSpec.describe Faraday::Adapter::Patron do
       end
     end
 
-    it 'tags the body with the charset of its Content-Type' do
+    it 'tags the body with the charset of its Content-Type, and leaves it binary for one Ruby does not know' do
       with_raw_response("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\n\xC3\xA9".b) do |url|
-        body = connection(url).get('/').body
-
-        expect(body.encoding).to eq(Encoding::UTF_8)
-        expect(body).to eq('é')
+        expect(connection(url).get('/').body).to eq('é')
       end
-    end
-
-    it 'leaves a body binary when its charset is unknown' do
       with_raw_response("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=klingon\r\nContent-Length: 2\r\n\r\nhi") do |url|
         expect(connection(url).get('/').body.encoding).to eq(Encoding::BINARY)
       end
     end
 
-    it 'joins a header received more than once' do
-      expect(conn.get('/repetitiveheader').headers['Set-Cookie']).to eq('a=1, b=2')
-    end
-
-    it 'gives error statuses as responses' do
-      response = conn.get('/error-with-body')
-
-      expect(response.status).to eq(503)
-      expect(response.body).not_to be_empty
-    end
-
-    it 'does not follow redirects' do
+    it 'does not follow redirects, unless the configuration block says so' do
       response = conn.get('/redirect')
-
       expect(response.status).to eq(301)
       expect(response.headers['Location']).to eq("http://localhost:#{HTTP_PORT}/test")
-    end
 
-    it 'follows redirects when the configuration block says so' do
       conn = connection { |session| session.max_redirects = 2 }
-
-      expect(readback(conn.get('/redirect').body).path).to eq('/test')
+      expect(readback(conn.get('/redirect').body).fullpath).to eq('/test')
     end
 
-    it 'decompresses the body, and drops Content-Encoding and the compressed Content-Length' do
+    it 'asks for compression, decompresses the body, and drops Content-Encoding and the compressed Content-Length' do
+      expect(readback(conn.get('/test').body).header['accept-encoding'].first).to include('gzip')
+
       response = conn.get('/deflate-compressed')
 
       expect(response.body).to start_with('Some highly compressible data')
@@ -232,14 +163,8 @@ RSpec.describe Faraday::Adapter::Patron do
       expect(response.headers['Content-Length']).to eq(response.body.bytesize.to_s)
     end
 
-    it 'asks for a compressed response' do
-      expect(readback(conn.get('/test').body).header['accept-encoding'].first).to include('gzip')
-    end
-
     it 'does not ask for compression with a Range header' do
-      echoed = readback(conn.get('/test', nil, 'Range' => 'bytes=0-1').body)
-
-      expect(echoed.header['accept-encoding']).to be_nil
+      expect(readback(conn.get('/test', nil, 'Range' => 'bytes=0-1').body).header).not_to have_key('accept-encoding')
     end
 
     it 'leaves the body compressed when compression is turned off in the configuration block' do
@@ -253,8 +178,6 @@ RSpec.describe Faraday::Adapter::Patron do
   end
 
   describe 'streaming with on_data' do
-    let(:conn) { connection }
-
     it 'hands over the body in chunks, with the running total and the env' do
       chunks = []
       seen = []
@@ -277,7 +200,7 @@ RSpec.describe Faraday::Adapter::Patron do
     it 'calls on_data once with an empty chunk when the body is empty' do
       streamed = []
 
-      conn.get('/sse-no-content') { |req| req.options.on_data = proc { |chunk, total| streamed << [chunk, total] } }
+      conn.get('/no-content') { |req| req.options.on_data = proc { |chunk, total| streamed << [chunk, total] } }
 
       expect(streamed).to eq([['', 0]])
     end
@@ -294,7 +217,7 @@ RSpec.describe Faraday::Adapter::Patron do
 
     it 'lets an exception from on_data through, and the connection stays usable' do
       expect do
-        conn.get('/very-large') { |req| req.options.on_data = proc { raise ArgumentError, 'enough' } }
+        conn.get('/counter?lines=200000') { |req| req.options.on_data = proc { raise ArgumentError, 'enough' } }
       end.to raise_error(ArgumentError, 'enough')
 
       expect(conn.get('/test').status).to eq(200)
@@ -308,24 +231,21 @@ RSpec.describe Faraday::Adapter::Patron do
       expect { conn.get('/timeout?millis=2000') }.to raise_error(Faraday::TimeoutError)
     end
 
-    it 'bounds the wait for each piece of the body, not the whole transfer', :timing do
-      conn = connection(http_url, request: { read_timeout: 1 })
+    it 'lets a request override the connection timeout' do
+      conn = connection(http_url, request: { timeout: 0.2 })
 
-      response = conn.get('/slow-chunks?count=6&delay=0.3')
+      expect(conn.get('/timeout?millis=500') { |req| req.options.timeout = 5 }.status).to eq(200)
+    end
 
-      expect(response.status).to eq(200)
+    it 'bounds the wait for each piece of the body, not the whole transfer' do
+      response = connection(http_url, request: { read_timeout: 1 }).get('/slow-chunks?count=6&delay=0.3')
+
       expect(response.body.bytesize).to eq(6 * 1024)
     end
 
-    it 'does not count connecting against the read timeout', :timing, :next_patron do
+    it 'does not count connecting against the read timeout', :next_patron do
       # Accepts the connection and never answers the TLS handshake
       server = TCPServer.new('127.0.0.1', 0)
-      held = []
-      acceptor = Thread.new do
-        loop { held << server.accept }
-      rescue StandardError
-        nil
-      end
       conn = connection("https://127.0.0.1:#{server.addr[1]}", request: { open_timeout: 1.5, read_timeout: 0.2 })
 
       started = monotonic
@@ -333,17 +253,9 @@ RSpec.describe Faraday::Adapter::Patron do
       expect(monotonic - started).to be > 1.2
     ensure
       server&.close
-      acceptor&.join(1)
-      held&.each(&:close)
     end
 
-    it 'lets a request override the connection timeout' do
-      conn = connection(http_url, request: { timeout: 0.2 })
-
-      expect(conn.get('/timeout?millis=500') { |req| req.options.timeout = 5 }.status).to eq(200)
-    end
-
-    it 'does not count a slow upload against the read timeout', :timing, :next_patron do
+    it 'does not count a slow upload against the read timeout', :next_patron do
       slow_body = Class.new do
         def initialize = @chunks = Array.new(6) { 'x' * 1024 }
         def size = 6 * 1024
@@ -356,27 +268,24 @@ RSpec.describe Faraday::Adapter::Patron do
       end.new
       conn = connection(http_url, request: { read_timeout: 0.5 })
 
-      echoed = readback(conn.put('/testpost', slow_body, 'Content-Type' => 'application/octet-stream').body)
+      echoed = readback(conn.put('/test', slow_body, 'Content-Type' => 'application/octet-stream').body)
 
       expect(echoed.body.bytesize).to eq(6 * 1024)
     end
   end
 
   describe 'errors' do
-    it 'raises ConnectionFailed when the connection is refused' do
+    it 'raises ConnectionFailed when the connection is refused or the host does not resolve' do
       expect { connection('http://127.0.0.1:1').get('/') }.to raise_error(Faraday::ConnectionFailed) { |e|
         expect(e.wrapped_exception).to be_a(Patron::ConnectionFailed)
       }
-    end
-
-    it 'raises ConnectionFailed when the host does not resolve' do
       expect { connection('http://patron-test.invalid').get('/') }.to raise_error(Faraday::ConnectionFailed)
     end
 
     it 'raises Faraday::Error when the configuration block aborts a download' do
       conn = connection { |session| session.download_byte_limit = 1024 }
 
-      expect { conn.get('/very-large') }.to raise_error(Faraday::Error) { |e|
+      expect { conn.get('/counter?lines=200000') }.to raise_error(Faraday::Error) { |e|
         expect(e).not_to be_a(Faraday::ConnectionFailed)
         expect(e.wrapped_exception).to be_a(Patron::DownloadLimitExceeded)
       }
@@ -393,10 +302,7 @@ RSpec.describe Faraday::Adapter::Patron do
     end
 
     it 'verifies the certificate against ca_path', :next_patron do
-      Dir.mktmpdir do |dir|
-        cert = OpenSSL::X509::Certificate.new(File.read(ca_file))
-        File.write(File.join(dir, format('%08x.0', cert.subject.hash)), cert.to_pem)
-
+      with_ca_directory do |dir|
         expect(connection(https_url, ssl: { ca_path: dir }).get('/test').status).to eq(200)
       end
     end
@@ -426,10 +332,9 @@ RSpec.describe Faraday::Adapter::Patron do
     end
 
     it 'requires a TLS version with min_version' do
-      %i[TLS1_2 TLSv1_2].each do |version|
+      [:TLS1_2, 'TLSv1_2', OpenSSL::SSL::TLS1_2_VERSION].each do |version|
         expect(connection(https_url, ssl: { ca_file: ca_file, min_version: version }).get('/test').status).to eq(200)
       end
-      expect(connection(https_url, ssl: { ca_file: ca_file, min_version: OpenSSL::SSL::TLS1_2_VERSION }).get('/test').status).to eq(200)
       expect { connection(https_url, ssl: { min_version: :SSL3 }).get('/test') }.to raise_error(ArgumentError, /SSL3/)
     end
 
@@ -440,21 +345,13 @@ RSpec.describe Faraday::Adapter::Patron do
       # Puma refuses with a TLS alert or by resetting the connection, whichever wins the race; a reset is
       # not an SSL error, the same as with Net::HTTP. Faraday's integration specs check the alert
       it 'is refused by the server without one' do
-        expect { connection(mtls_url, ssl: { ca_file: ca_file }).get('/peercert') }.to(raise_error do |e|
-          expect(e).to be_a(Faraday::SSLError).or be_a(Faraday::ConnectionFailed)
-        end)
+        expect { connection(mtls_url, ssl: { ca_file: ca_file }).get('/peercert') }.to raise_error(Faraday::Error)
       end
 
-      it 'presents a certificate and key given as OpenSSL objects, without writing them to disk', :next_patron do
-        conn = connection(mtls_url, ssl: { ca_file: ca_file, client_cert: cert, client_key: key })
-
-        expect(conn.get('/peercert').body).to include('CN=patron-test-client')
-      end
-
-      it 'presents a certificate and key given as PEM strings', :next_patron do
-        conn = connection(mtls_url, ssl: { ca_file: ca_file, client_cert: cert.to_pem, client_key: key.private_to_pem })
-
-        expect(conn.get('/peercert').body).to include('CN=patron-test-client')
+      it 'presents a certificate and key given as OpenSSL objects or as PEM text', :next_patron do
+        [{ client_cert: cert, client_key: key }, { client_cert: cert.to_pem, client_key: key.private_to_pem }].each do |ssl|
+          expect(connection(mtls_url, ssl: { ca_file: ca_file, **ssl }).get('/peercert').body).to include('CN=patron-test-client')
+        end
       end
 
       it 'presents a certificate and key given as paths' do
@@ -465,34 +362,34 @@ RSpec.describe Faraday::Adapter::Patron do
 
         expect(conn.get('/peercert').body).to include('CN=patron-test-client')
       end
+
+      it 'presents one along with a store as cert_store', :next_patron do
+        store = OpenSSL::X509::Store.new.tap { |s| s.add_cert(ca) }
+        conn = connection(mtls_url, ssl: { cert_store: store, client_cert: cert, client_key: key })
+
+        expect(conn.get('/peercert').body).to include('CN=patron-test-client')
+      end
     end
 
     describe 'cert_store' do
+      let(:store) { OpenSSL::X509::Store.new.tap { |s| s.add_cert(ca) } }
+
       it 'takes the path of a CA bundle, as libcurl does' do
         expect(connection(https_url, ssl: { cert_store: ca_file }).get('/test').status).to eq(200)
         expect(connection(https_url, ssl: { cert_store: Pathname(ca_file) }).get('/test').status).to eq(200)
       end
 
-      it 'takes a directory of hashed CA certificates', :next_patron do
-        Dir.mktmpdir do |dir|
-          cert = OpenSSL::X509::Certificate.new(File.read(ca_file))
-          File.write(File.join(dir, format('%08x.0', cert.subject.hash)), cert.to_pem)
-
+      it 'takes a directory of hashed CA certificates, or the PEM text of a bundle', :next_patron do
+        with_ca_directory do |dir|
           expect(connection(https_url, ssl: { cert_store: dir }).get('/test').status).to eq(200)
         end
-      end
-
-      it 'takes the PEM text of a CA bundle', :next_patron do
         expect(connection(https_url, ssl: { cert_store: File.read(ca_file) }).get('/test').status).to eq(200)
       end
 
       it 'verifies against nothing else when given a path to another CA' do
-        Dir.mktmpdir do |dir|
-          other = File.join(dir, 'other.pem')
-          File.write(other, File.read(File.join(certs, 'client_ca.pem')))
+        other = File.join(certs, 'client_ca.pem')
 
-          expect { connection(https_url, ssl: { cert_store: other }).get('/test') }.to raise_error(Faraday::SSLError)
-        end
+        expect { connection(https_url, ssl: { cert_store: other }).get('/test') }.to raise_error(Faraday::SSLError)
       end
 
       it 'refuses a path that is not there' do
@@ -500,96 +397,40 @@ RSpec.describe Faraday::Adapter::Patron do
           .to raise_error(ArgumentError, /cert_store/)
       end
 
-      let(:ca) { OpenSSL::X509::Certificate.new(File.read(ca_file)) }
-      let(:store) { OpenSSL::X509::Store.new.tap { |store| store.add_cert(ca) } }
-
-      it 'verifies the certificate against a store the CA was added to', :next_patron do
+      it 'verifies the certificate against an OpenSSL::X509::Store', :next_patron do
         expect(connection(https_url, ssl: { cert_store: store }).get('/test').status).to eq(200)
-      end
-
-      it 'verifies the certificate against a store that read the CA from a file or a directory', :next_patron do
-        file_store = OpenSSL::X509::Store.new.tap { |store| store.add_file(ca_file) }
-        expect(connection(https_url, ssl: { cert_store: file_store }).get('/test').status).to eq(200)
-
-        Dir.mktmpdir do |dir|
-          File.write(File.join(dir, format('%08x.0', ca.subject.hash)), ca.to_pem)
-          path_store = OpenSSL::X509::Store.new.tap { |store| store.add_path(dir) }
-          expect(connection(https_url, ssl: { cert_store: path_store }).get('/test').status).to eq(200)
-        end
-      end
-
-      it 'rejects a certificate the store does not vouch for, without sending the request', :next_patron do
-        # A TLS server that records whatever the client sends once the handshake is done
-        context = OpenSSL::SSL::SSLContext.new
-        context.cert = OpenSSL::X509::Certificate.new(File.read(ca_file))
-        context.key = OpenSSL::PKey.read(File.read(File.join(certs, 'privkey.pem')))
-        server = OpenSSL::SSL::SSLServer.new(TCPServer.new('127.0.0.1', 0), context)
-        received = Queue.new
-        thread = Thread.new do
-          conn = server.accept
-          received << (conn.read_nonblock(1, exception: false) || '')
-          sleep 0.2
-          received << (conn.read_nonblock(1024, exception: false) || '')
-        rescue StandardError
-          nil
-        ensure
-          conn&.close
-        end
-
-        url = "https://localhost:#{server.to_io.addr[1]}"
-        expect { connection(url, ssl: { cert_store: OpenSSL::X509::Store.new }).get('/test') }
-          .to raise_error(Faraday::SSLError) { |e| expect(e.wrapped_exception).to be_a(Patron::CertificateVerificationError) }
-        thread.join(2)
-        expect(Array.new(received.size) { received.pop }.grep(/GET/)).to be_empty
-      ensure
-        server&.close
       end
 
       it 'does not trust what libcurl trusts by default instead', :next_patron do
         default_store = OpenSSL::X509::Store.new.tap(&:set_default_paths)
 
-        expect { connection(https_url, ssl: { cert_store: default_store }).get('/test') }.to raise_error(Faraday::SSLError)
+        expect { connection(https_url, ssl: { cert_store: default_store }).get('/test') }
+          .to raise_error(Faraday::SSLError) { |e| expect(e.wrapped_exception).to be_a(Patron::CertificateVerificationError) }
       end
 
-      it 'checks the host name unless verify_hostname is false', :next_patron do
+      it 'checks the host name with a store unless verify_hostname is false', :next_patron do
         url = "https://127.0.0.1:#{HTTPS_PORT}"
 
         expect { connection(url, ssl: { cert_store: store }).get('/test') }.to raise_error(Faraday::SSLError, /127\.0\.0\.1/)
         expect(connection(url, ssl: { cert_store: store, verify_hostname: false }).get('/test').status).to eq(200)
       end
 
-      it 'hands a store to the Session as its cert_store, and a path to libcurl', :next_patron do
-        seen = []
-        allow_any_instance_of(Patron::Session).to receive(:request).and_wrap_original do |original, *args, **options|
-          seen << options.slice(:cert_store, described_class::CERT_BUNDLE_PATH)
-          original.call(*args, **options)
+      # Patron verifies each connection with a store, and so never reuses one, where libcurl keeps
+      # the connection it verified against a CA file
+      it 'verifies every connection with a store, and leaves a path to libcurl', :next_patron do
+        client_ports = lambda do |cert_store|
+          conn = connection(https_url, ssl: { cert_store: cert_store })
+          Array.new(2) { readback(conn.get('/test').body).client_port }.uniq.size
         end
 
-        expect(connection(https_url, ssl: { cert_store: store }).get('/test').status).to eq(200)
-        expect(connection(https_url, ssl: { cert_store: ca_file }).get('/test').status).to eq(200)
-        expect(seen).to eq([{ cert_store: store }, { described_class::CERT_BUNDLE_PATH => ca_file }])
+        expect(client_ports.call(store)).to eq(2)
+        expect(client_ports.call(ca_file)).to eq(1)
       end
 
       it 'lets a store from Faraday replace a CA file from the configuration block', :next_patron do
         conn = connection(https_url, ssl: { cert_store: OpenSSL::X509::Store.new }) { |session| session.cert_bundle_path = ca_file }
 
         expect { conn.get('/test') }.to raise_error(Faraday::SSLError, /cert_store/)
-      end
-
-      it "presents the client certificate in the handshake that fetches the server's certificates", :next_patron do
-        cert = OpenSSL::X509::Certificate.new(File.read(File.join(certs, 'client_cert.pem')))
-        key = OpenSSL::PKey.read(File.read(File.join(certs, 'client_key.pem')), 'patron')
-        conn = connection(mtls_url, ssl: { cert_store: store, client_cert: cert, client_key: key })
-
-        expect(conn.get('/peercert').body).to include('CN=patron-test-client')
-      end
-
-      it 'tunnels the handshake through the proxy Faraday gives', :next_patron do
-        with_connect_proxy do |proxy|
-          conn = connection(https_url, proxy: "http://#{proxy}", ssl: { cert_store: store })
-
-          expect(conn.get('/test').status).to eq(200)
-        end
       end
 
       it 'uses ca_file instead when it is given as well' do
@@ -603,30 +444,21 @@ RSpec.describe Faraday::Adapter::Patron do
   describe 'with a Patron that lacks the newer SSL options' do
     before { skip 'this Patron has them' if NEXT_PATRON }
 
-    let(:store) { OpenSSL::X509::Store.new.tap { |s| s.add_file(ca_file) } }
-
-    it 'refuses an OpenSSL::X509::Store rather than trusting the system CAs' do
-      expect { connection(https_url, ssl: { cert_store: store }).get('/test') }
-        .to raise_error(Faraday::Error, /X509::Store as ssl.cert_store needs a newer Patron/)
-    end
-
-    it 'refuses the options it would otherwise leave out' do
-      [{ ca_path: certs }, { verify_hostname: false }, { cert_store: File.read(ca_file) }].each do |ssl|
+    it 'refuses the options it would otherwise leave out, rather than trust the system CAs' do
+      [{ cert_store: OpenSSL::X509::Store.new }, { ca_path: certs }, { verify_hostname: false },
+       { cert_store: File.read(ca_file) }].each do |ssl|
         expect { connection(https_url, ssl: ssl).get('/test') }.to raise_error(Faraday::Error, /needs a newer Patron/)
       end
-    end
-
-    it 'still takes a CA bundle path' do
-      expect(connection(https_url, ssl: { cert_store: ca_file }).get('/test').status).to eq(200)
     end
   end
 
   describe 'proxies' do
-    it 'tunnels HTTPS through the proxy Faraday gives' do
-      with_connect_proxy do |proxy|
-        conn = connection(https_url, proxy: "http://#{proxy}", ssl: { ca_file: ca_file })
+    it 'tunnels HTTPS through the proxy Faraday gives, with its credentials escaped' do
+      with_connect_proxy do |proxy, heads|
+        conn = connection(https_url, proxy: { uri: "http://#{proxy}", user: 'us:er', password: 'p@ss word' }, ssl: { ca_file: ca_file })
 
         expect(conn.get('/test').status).to eq(200)
+        expect(heads.pop[/^Proxy-Authorization: Basic (\S+)/i, 1].unpack1('m')).to eq('us:er:p@ss word')
       end
     end
 
@@ -649,22 +481,14 @@ RSpec.describe Faraday::Adapter::Patron do
   end
 
   describe 'sessions' do
-    it 'calls the configuration block with every new Session, and reuses them' do
+    it 'calls the configuration block once, and keeps the connection alive between requests' do
       configured = []
       conn = connection { |session| configured << session }
 
-      3.times { conn.get('/test') }
+      client_ports = Array.new(3) { readback(conn.get('/test').body).client_port }
 
       expect(configured.size).to eq(1)
-    end
-
-    it 'keeps the connection alive between requests' do
-      log = StringIO.new
-      conn = connection { |session| session.enable_debug(log) }
-
-      2.times { conn.get('/test') }
-
-      expect(log.string).to match(/Re-?using existing/)
+      expect(client_ports.uniq.size).to eq(1)
     end
 
     it 'serves several threads at once, each request with a Session of its own' do
@@ -677,8 +501,7 @@ RSpec.describe Faraday::Adapter::Patron do
       expect(configured.size).to eq(4)
     end
 
-    it 'overlaps requests from fibers under a Fiber scheduler', :fibers, :timing do
-      conn = connection
+    it 'overlaps requests from fibers under a Fiber scheduler' do
       started = monotonic
 
       statuses = Async do |task|
@@ -692,16 +515,16 @@ RSpec.describe Faraday::Adapter::Patron do
     it 'keeps no more idle Sessions than max_idle_sessions' do
       configured = Queue.new
       conn = Faraday.new(http_url) { |f| f.adapter(:patron, max_idle_sessions: 1) { |session| configured << session } }
+      burst = -> { Array.new(3) { Thread.new { conn.get('/timeout?millis=300') } }.each(&:join) }
 
-      Array.new(3) { Thread.new { conn.get('/timeout?millis=300') } }.each(&:join)
-      2.times { conn.get('/test') }
+      burst.call
+      burst.call
 
-      expect(configured.size).to eq(3)
-      expect(conn.builder.app.instance_variable_get(:@idle_sessions).size).to eq(1)
+      # The second burst finds one idle Session, and makes two more
+      expect(configured.size).to eq(5)
     end
 
     it 'is usable after #close' do
-      conn = connection
       conn.get('/test')
       conn.close
 

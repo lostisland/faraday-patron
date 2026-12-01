@@ -11,8 +11,6 @@ AllCops:
   Exclude:
     - 'tmp/**/*'
     - 'vendor/**/*'
-    # The test server and its helpers come from Patron's own suite, and are kept as they are there
-    - 'spec/support/**/*'
   SuggestExtensions: false
   NewCops: enable
 

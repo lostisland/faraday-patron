@@ -6,25 +6,19 @@ require 'puma'
 require 'puma/server'
 require 'puma/minissl'
 
-class PatronTestServer
+# Puma serving config.ru, over plain HTTP, over HTTPS, or over HTTPS that wants a client certificate
+# signed by `client_ca`
+module TestServer
   CONFIG_RU = File.join(__dir__, 'config.ru')
   CERT_DIR = File.join(__dir__, 'certs')
-  APP = Rack::Builder.new_from_string(File.read(CONFIG_RU), CONFIG_RU)
 
-  def self.start(ssl = false, port = 9001, client_ca: nil)
-    # Reset the RSpec's SIGINT handler that does not really terminate after
-    # the first Ctrl+C pressed.
-    # Useful to terminate the forked process before Puma is actually started:
-    # it happens when running one particular example that does not need Puma
-    # so the specs are in fact finished before the Puma started.
+  def self.start(port, ssl: false, client_ca: nil)
     Signal.trap('INT', 'EXIT')
-
-    # COPY is not in Puma's default verb list, and the specs exercise it
-    server = Puma::Server.new(APP, nil, min_threads: 0, max_threads: 5, supported_http_methods: :any)
+    server = Puma::Server.new(Rack::Builder.new_from_string(File.read(CONFIG_RU), CONFIG_RU), nil, max_threads: 5)
     if ssl
-      server.add_ssl_listener('0.0.0.0', port.to_i, ssl_context(client_ca))
+      server.add_ssl_listener('127.0.0.1', port, ssl_context(client_ca))
     else
-      server.add_tcp_listener('0.0.0.0', port.to_i)
+      server.add_tcp_listener('127.0.0.1', port)
     end
     server.run.join
   end
@@ -34,7 +28,6 @@ class PatronTestServer
     ctx.key = File.join(CERT_DIR, 'privkey.pem')
     ctx.cert = File.join(CERT_DIR, 'cacert.pem')
     if client_ca
-      # force_peer makes Puma drop the handshake when no valid client certificate is presented
       ctx.ca = client_ca
       ctx.verify_mode = Puma::MiniSSL::VERIFY_PEER | Puma::MiniSSL::VERIFY_FAIL_IF_NO_PEER_CERT
     else
