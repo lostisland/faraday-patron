@@ -1,9 +1,7 @@
 # frozen_string_literal: true
 
-# Runs Faraday's own integration specs - the ones that go to a real httpbin, real proxies and an
-# HTTPS server of their own - with Patron as Faraday's default adapter. The specs are not in the
-# faraday gem, so `rake faraday:integration` checks them out from the Faraday repository at the tag
-# of the installed version; their helpers are in the gem. compose.yml next to this file runs them locally.
+# Faraday's own integration specs (httpbin, two proxies and an HTTPS server of their own) with Patron
+# as the default adapter. `rake faraday:integration` checks them out; compose.yml runs them locally.
 
 require 'fileutils'
 require 'json'
@@ -16,9 +14,8 @@ require 'faraday/patron'
 
 Faraday.default_adapter = :patron
 
-# Faraday's integration helper switches WebMock off around every example, and on again after.
-# WebMock is not loaded here at all: it hooks into Patron::Session, and these specs are about
-# what goes over the wire
+# Faraday's integration helper switches WebMock off and on around every example. It is not loaded
+# at all here, since it hooks into Patron::Session
 module WebMock
   def self.disable! = nil
   def self.enable! = nil
@@ -32,15 +29,12 @@ Dir[File.join(faraday_support, 'integration', '*.rb')].each { |path| require pat
 
 # What the adapter can not do, by full example description, with the reason
 UNSUPPORTED = {
-  # It asks httpbin for ten chunks of 100 bytes and expects on_data to be called with exactly those.
-  # When several of them have arrived by the time the adapter reads, libcurl hands them over at once,
-  # and so does the adapter: on_data gets what there is, not the server's chunk boundaries
+  # It expects on_data to get exactly the ten chunks httpbin sent, where libcurl may hand over several at once
   'Faraday::RequestOptions streaming with on_data streams response body in chunks' =>
     'on_data is called with what has arrived, which may be several of the chunks the server sent'
 }.freeze
 
-# What needs the SSL options that came after Patron 1.1 (see Faraday::Adapter::Patron::PATRON_FEATURES).
-# With Patron 1.1 the adapter refuses these requests rather than send them without the option
+# What needs the SSL options that came after Patron 1.1 (see Faraday::Adapter::Patron::PATRON_FEATURES)
 NEXT_PATRON = Patron::Session.method_defined?(:cert_store=)
 NEEDS_NEXT_PATRON = [
   'Faraday::SSLOptions custom CA accepts the certificate when the CA is given as cert_store',

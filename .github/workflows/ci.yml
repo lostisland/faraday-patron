@@ -70,10 +70,8 @@ jobs:
         patron: ['', master]
     env:
       PATRON_GIT: ${{ matrix.patron }}
-    # The job runs in a container so that the service containers are reachable by name, and so
-    # that the proxies can reach the HTTPS server the specs start, by the job container's hostname.
-    # This is how Faraday runs these specs itself (its .github/workflows/integration-tests.yml), and
-    # spec/faraday_integration/compose.yml does the same locally
+    # In a container, so that the services are reachable by name and the proxies can reach the HTTPS
+    # server the specs start, as in Faraday's own integration-tests.yml (and compose.yml locally)
     container: ruby:4.0
     services:
       httpbin:
@@ -108,7 +106,5 @@ jobs:
           wait_for --proxy http://proxy:8080 http://httpbin/get
           wait_for --proxy http://auth-proxy:8080 --proxy-user 'user:p@ss word' http://httpbin/get
       - name: Run Faraday's integration specs
-        # Checks out spec/integration of the Faraday release that bundle installed, and runs it with
-        # Faraday.default_adapter = :patron (see spec/faraday_integration/helper.rb)
         timeout-minutes: 4
         run: bundle exec rake faraday:integration
