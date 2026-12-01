@@ -60,6 +60,26 @@ What the adapter can't do: `ssl.max_version`, `ssl.ciphers`, `write_timeout`, `b
 requests. A Content-Encoding libcurl doesn't know fails the request, where Net::HTTP would hand over
 the encoded body; turn `automatic_content_encoding` off in the block for servers that send those.
 
+### SSL options
+
+What each of Faraday's `ssl` options takes, and what it becomes in Patron:
+
+| Faraday option | Takes | Becomes |
+|---|---|---|
+| `verify: false` (or `verify_mode: OpenSSL::SSL::VERIFY_NONE`) | | `insecure = true` - nothing is verified |
+| `verify_hostname: false` | | `verify_hostname = false` - the CA is still verified |
+| `ca_file` | path of a PEM bundle of CA certificates | `cert_bundle_path` (`cacert` in Patron 1.1) |
+| `ca_path` | path of a directory of hashed CA certificates (`openssl rehash`) | `cert_directory_path` |
+| `cert_store` | path of a PEM bundle, path of a directory, PEM text, or an `OpenSSL::X509::Store` | `cert_bundle_path`, `cert_directory_path`, `cert_bundle` or `cert_store` - see below |
+| `client_cert` | `OpenSSL::X509::Certificate`, PEM text, or the path of a PEM file | `client_cert` (PEM text) or `ssl_cert` (path) |
+| `client_key` | `OpenSSL::PKey`, PEM text, or the path of a PEM file | `client_key` (PEM text) or `ssl_key` (path) |
+| `min_version` (or `version`) | `:TLS1_2`, `'TLSv1_3'`, `OpenSSL::SSL::TLS1_2_VERSION` and the like | `ssl_version` |
+
+A `cert_store` String is PEM text when it has a `-----BEGIN ` line in it, a directory when there is one
+at that path, and a file otherwise - one that does not exist raises `ArgumentError`. DER certificates
+are not taken anywhere: libcurl wants PEM, which `OpenSSL::X509::Certificate.new(der).to_pem` gives you.
+`max_version`, `ciphers`, `hostname` and `verify_depth` are not supported.
+
 ### Trusting your own CAs
 
 Give libcurl the CA certificates the way it takes them natively: a PEM bundle, or a directory of

@@ -530,17 +530,17 @@ RSpec.describe Faraday::Adapter::Patron do
       it 'hands a store to the Session as its cert_store, and a path to libcurl', :next_patron do
         seen = []
         allow_any_instance_of(Patron::Session).to receive(:request).and_wrap_original do |original, *args, **options|
-          seen << options.slice(:cert_store, :cacert)
+          seen << options.slice(:cert_store, described_class::CERT_BUNDLE_PATH)
           original.call(*args, **options)
         end
 
         expect(connection(https_url, ssl: { cert_store: store }).get('/test').status).to eq(200)
         expect(connection(https_url, ssl: { cert_store: ca_file }).get('/test').status).to eq(200)
-        expect(seen).to eq([{ cert_store: store }, { cacert: ca_file }])
+        expect(seen).to eq([{ cert_store: store }, { described_class::CERT_BUNDLE_PATH => ca_file }])
       end
 
       it 'lets a store from Faraday replace a CA file from the configuration block', :next_patron do
-        conn = connection(https_url, ssl: { cert_store: OpenSSL::X509::Store.new }) { |session| session.cacert = ca_file }
+        conn = connection(https_url, ssl: { cert_store: OpenSSL::X509::Store.new }) { |session| session.cert_bundle_path = ca_file }
 
         expect { conn.get('/test') }.to raise_error(Faraday::SSLError, /cert_store/)
       end

@@ -108,13 +108,17 @@ module Faraday
       # Patron 1.1 ignores an option it does not know, and leaving out one of these would make the
       # request trust the system CAs, or present no client certificate
       PATRON_FEATURES = {
-        ssl_verify_hostname: 'ssl.verify_hostname = false',
-        capath: 'ssl.ca_path, or a directory as ssl.cert_store',
-        cacert_blob: 'PEM text as ssl.cert_store',
+        verify_hostname: 'ssl.verify_hostname = false',
+        cert_directory_path: 'ssl.ca_path, or a directory as ssl.cert_store',
+        cert_bundle: 'PEM text as ssl.cert_store',
         cert_store: 'an OpenSSL::X509::Store as ssl.cert_store',
-        ssl_cert_blob: 'ssl.client_cert as an object or PEM text',
-        ssl_key_blob: 'ssl.client_key as an object or PEM text'
+        client_cert: 'ssl.client_cert as an object or PEM text',
+        client_key: 'ssl.client_key as an object or PEM text'
       }.freeze
+
+      # The path of a CA bundle: cert_bundle_path since Patron renamed it, cacert in Patron 1.1, where the
+      # new name does not exist and the old one would warn
+      CERT_BUNDLE_PATH = ::Patron::Session.method_defined?(:cert_bundle_path=) ? :cert_bundle_path : :cacert
 
       # Raised by Patron when a Session#cert_store refuses the server. Patron 1.1 does not have it
       CERTIFICATE_VERIFICATION_ERROR =
@@ -289,9 +293,9 @@ module Faraday
           options[:insecure] = true
         else
           options[:insecure] = false if ssl.verify == true
-          options[:ssl_verify_hostname] = false if ssl.verify_hostname == false
-          options[:cacert] = ssl.ca_file.to_s if ssl.ca_file
-          options[:capath] = ssl.ca_path.to_s if ssl.ca_path
+          options[:verify_hostname] = false if ssl.verify_hostname == false
+          options[CERT_BUNDLE_PATH] = ssl.ca_file.to_s if ssl.ca_file
+          options[:cert_directory_path] = ssl.ca_path.to_s if ssl.ca_path
           # A store is the Session's cert_store; a path or PEM text is what libcurl takes, the same as
           # ca_file and ca_path, which win over either
           if ssl.cert_store && !ssl.ca_file && !ssl.ca_path
@@ -319,11 +323,11 @@ module Faraday
       # PEM text goes to libcurl from memory, a directory as its CA path, anything else as its CA file
       def ca_source_options(store, options)
         if pem?(store)
-          options[:cacert_blob] = store
+          options[:cert_bundle] = store
         elsif File.directory?(store)
-          options[:capath] = store.to_s
+          options[:cert_directory_path] = store.to_s
         elsif File.file?(store)
-          options[:cacert] = store.to_s
+          options[CERT_BUNDLE_PATH] = store.to_s
         else
           raise ArgumentError, "ssl.cert_store #{store.to_s.inspect} is neither a CA bundle, nor a directory of CAs, " \
                                'nor PEM text'
@@ -342,13 +346,13 @@ module Faraday
           nil
         when String, Pathname
           if pem?(cert)
-            options[:ssl_cert_blob] = cert.to_s
+            options[:client_cert] = cert.to_s
             options[:ssl_cert_type] = 'PEM'
           else
             options[:ssl_cert] = cert.to_s
           end
         else
-          options[:ssl_cert_blob] = cert.to_pem
+          options[:client_cert] = cert.to_pem
           options[:ssl_cert_type] = 'PEM'
         end
       end
@@ -358,9 +362,9 @@ module Faraday
         when nil
           nil
         when String, Pathname
-          pem?(key) ? options[:ssl_key_blob] = key.to_s : options[:ssl_key] = key.to_s
+          pem?(key) ? options[:client_key] = key.to_s : options[:ssl_key] = key.to_s
         else
-          options[:ssl_key_blob] = key.respond_to?(:private_to_pem) ? key.private_to_pem : key.to_pem
+          options[:client_key] = key.respond_to?(:private_to_pem) ? key.private_to_pem : key.to_pem
         end
       end
 
