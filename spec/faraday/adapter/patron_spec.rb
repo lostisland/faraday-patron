@@ -88,6 +88,11 @@ RSpec.describe Faraday::Adapter::Patron do
       expect(readback(response.body).header['user-agent']).to be_nil
     end
 
+    it 'refuses a header with a CR or LF in it rather than send the header it would start' do
+      expect { conn.get('/test', nil, 'X-A' => "a\r\nX-Injected: 1") }.to raise_error(ArgumentError, /CR or LF/)
+      expect { conn.get('/test', nil, "X-A\nX-Injected: 1" => 'a') }.to raise_error(ArgumentError, /CR or LF/)
+    end
+
     it 'lets a request header replace a configuration block header that differs in case' do
       conn = connection(http_url, headers: { 'x-thing' => 'faraday' }) { |session| session.headers['X-Thing'] = 'block' }
 
@@ -399,6 +404,12 @@ RSpec.describe Faraday::Adapter::Patron do
     it 'does not verify with verify: false or VERIFY_NONE' do
       expect(connection(https_url, ssl: { verify: false }).get('/test').status).to eq(200)
       expect(connection(https_url, ssl: { verify_mode: OpenSSL::SSL::VERIFY_NONE }).get('/test').status).to eq(200)
+    end
+
+    it 'lets verify_mode win over verify, as Net::HTTP does' do
+      conn = connection(https_url, ssl: { verify: false, verify_mode: OpenSSL::SSL::VERIFY_PEER })
+
+      expect { conn.get('/test') }.to raise_error(Faraday::SSLError)
     end
 
     it 'lets verify: true override an insecure configuration block' do

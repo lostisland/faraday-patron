@@ -238,9 +238,15 @@ module Faraday
       # Patron merges the Session's headers under the request's, by exact name. A Faraday header that only
       # differs in case from one in the Session takes the Session's spelling, so that it replaces it
       # instead of both being sent
+      # libcurl sends a header as it is given, so a CR or LF in one would end it and start another;
+      # Net::HTTP refuses those too
       def request_headers(session, env)
         session_names = session.headers.keys.to_h { |name| [name.to_s.downcase, name] }
-        env.request_headers.to_hash.transform_keys { |name| session_names.fetch(name.to_s.downcase, name) }
+        env.request_headers.to_hash.to_h do |name, value|
+          raise ArgumentError, "header #{name} has a CR or LF in it" if "#{name}#{value}".match?(/[\r\n]/)
+
+          [session_names.fetch(name.to_s.downcase, name), value]
+        end
       end
 
       # Only what Faraday sets explicitly is passed, so that the Session's own settings (the adapter's
@@ -289,23 +295,12 @@ module Faraday
       end
 
       def ssl_options(ssl, options)
-        if ssl.verify == false || verify_none?(ssl.verify_mode)
+        if insecure?(ssl)
           options[:insecure] = true
         else
-          options[:insecure] = false if ssl.verify == true
+          options[:insecure] = false if ssl.verify_mode || ssl.verify == true
           options[:verify_hostname] = false if ssl.verify_hostname == false
-          options[CERT_BUNDLE_PATH] = ssl.ca_file.to_s if ssl.ca_file
-          options[:cert_directory_path] = ssl.ca_path.to_s if ssl.ca_path
-          # A store is the Session's cert_store; a path or PEM text is what libcurl takes, the same as
-          # ca_file and ca_path, which win over either
-          if ssl.cert_store && !ssl.ca_file && !ssl.ca_path
-            if ca_source?(ssl.cert_store)
-              ca_source_options(ssl.cert_store,
-                                options)
-            else
-              options[:cert_store] = ssl.cert_store
-            end
-          end
+          ca_options(ssl, options)
         end
 
         client_cert(ssl.client_cert, options)
@@ -315,14 +310,22 @@ module Faraday
         options[:ssl_version] = tls_version(version) if version
       end
 
-      # A cert_store libcurl can take as it is, as opposed to an OpenSSL::X509::Store
-      def ca_source?(store)
-        store.is_a?(String) || store.is_a?(Pathname)
+      # verify_mode wins over verify, as with Net::HTTP
+      def insecure?(ssl)
+        ssl.verify_mode ? verify_none?(ssl.verify_mode) : ssl.verify == false
       end
 
-      # PEM text goes to libcurl from memory, a directory as its CA path, anything else as its CA file
-      def ca_source_options(store, options)
-        if pem?(store)
+      # ca_file and ca_path win over cert_store. A store is the Session's cert_store; a path or PEM text
+      # goes to libcurl, PEM text from memory and a directory as its CA path
+      def ca_options(ssl, options)
+        options[CERT_BUNDLE_PATH] = ssl.ca_file.to_s if ssl.ca_file
+        options[:cert_directory_path] = ssl.ca_path.to_s if ssl.ca_path
+        store = ssl.cert_store
+        return if store.nil? || ssl.ca_file || ssl.ca_path
+
+        if !store.is_a?(String) && !store.is_a?(Pathname)
+          options[:cert_store] = store
+        elsif pem?(store)
           options[:cert_bundle] = store
         elsif File.directory?(store)
           options[:cert_directory_path] = store.to_s
