@@ -21,7 +21,7 @@ jobs:
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
         with:
-          ruby-version: '3.4'
+          ruby-version: '4.0'
           bundler-cache: true
 
       - name: Rubocop
@@ -33,11 +33,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ruby: ['3.3', '3.4', '4.0']
+        # The oldest Ruby both Patron and Faraday support, and the newest
+        ruby: ['3.3', '4.0']
         patron: ['']
         include:
           # What Patron has not released yet: the specs tagged :next_patron run against it
-          - ruby: '3.4'
+          - ruby: '4.0'
             patron: master
     env:
       PATRON_GIT: ${{ matrix.patron }}
@@ -73,7 +74,7 @@ jobs:
     # that the proxies can reach the HTTPS server the specs start, by the job container's hostname.
     # This is how Faraday runs these specs itself (its .github/workflows/integration-tests.yml), and
     # spec/faraday_integration/compose.yml does the same locally
-    container: ruby:3.4
+    container: ruby:4.0
     services:
       httpbin:
         image: kennethreitz/httpbin:latest

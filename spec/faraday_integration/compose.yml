@@ -15,7 +15,7 @@ services:
     image: mitmproxy/mitmproxy:12
     command: mitmdump --set ignore_hosts=.* --set "proxyauth=user:p@ss word"
   specs:
-    image: ruby:${RUBY_VERSION:-3.4}
+    image: ruby:${RUBY_VERSION:-4.0}
     environment:
       PATRON_GIT: ${PATRON_GIT:-}
     depends_on: [httpbin, proxy, auth-proxy]
