@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
+require 'faraday'
 require 'patron'
+require 'pathname'
+require 'uri'
 require_relative 'adapter/patron'
 require_relative 'patron/version'
 
