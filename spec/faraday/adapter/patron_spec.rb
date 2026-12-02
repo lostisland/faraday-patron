@@ -96,6 +96,11 @@ RSpec.describe Faraday::Adapter::Patron do
       expect { conn.get('/test', nil, "X-A\nX-Injected: 1" => 'a') }.to raise_error(ArgumentError, /CR or LF/)
     end
 
+    it 'sends OPTIONS and TRACE' do
+      expect(readback(conn.options('/test').body).request_method).to eq('OPTIONS')
+      expect(readback(conn.trace('/test').body).request_method).to eq('TRACE')
+    end
+
     it 'sends a HEAD request and gives an empty body' do
       response = conn.head('/test')
 
@@ -229,6 +234,18 @@ RSpec.describe Faraday::Adapter::Patron do
       conn = connection(http_url, request: { timeout: 0.3 })
 
       expect { conn.get('/timeout?millis=2000') }.to raise_error(Faraday::TimeoutError)
+    end
+
+    it 'raises TimeoutError when connecting takes longer than open_timeout' do
+      # Accepts the connection and never answers the TLS handshake, which open_timeout covers
+      server = TCPServer.new('127.0.0.1', 0)
+      conn = connection("https://127.0.0.1:#{server.addr[1]}", request: { open_timeout: 0.3, timeout: 10 })
+
+      started = monotonic
+      expect { conn.get('/') }.to raise_error(Faraday::TimeoutError)
+      expect(monotonic - started).to be < 3
+    ensure
+      server&.close
     end
 
     it 'lets a request override the connection timeout' do
@@ -460,6 +477,10 @@ RSpec.describe Faraday::Adapter::Patron do
         expect(conn.get('/test').status).to eq(200)
         expect(heads.pop[/^Proxy-Authorization: Basic (\S+)/i, 1].unpack1('m')).to eq('us:er:p@ss word')
       end
+    end
+
+    it 'raises ConnectionFailed when the proxy Faraday gives can not be reached' do
+      expect { connection(http_url, proxy: 'http://127.0.0.1:1').get('/test') }.to raise_error(Faraday::ConnectionFailed)
     end
 
     it 'does not let libcurl pick a proxy from the environment by itself' do
