@@ -11,7 +11,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install dependencies
         run: |
@@ -44,7 +44,7 @@ jobs:
       PATRON_GIT: ${{ matrix.patron }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install dependencies
         run: |
@@ -85,7 +85,7 @@ jobs:
         image: mitmproxy/mitmproxy:12
         command: mitmdump --set ignore_hosts=.* --set "proxyauth=user:p@ss word"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install libcurl
         run: |
           apt-get update
