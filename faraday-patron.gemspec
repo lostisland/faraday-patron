@@ -13,7 +13,7 @@ Gem::Specification.new do |spec|
   spec.homepage = 'https://github.com/lostisland/faraday-patron'
   spec.license = 'MIT'
 
-  spec.required_ruby_version = Gem::Requirement.new('>= 2.6')
+  spec.required_ruby_version = Gem::Requirement.new('>= 3.3')
 
   spec.metadata['homepage_uri'] = spec.homepage
   spec.metadata['source_code_uri'] = 'https://github.com/lostisland/faraday-patron'
@@ -22,5 +22,8 @@ Gem::Specification.new do |spec|
   spec.files = Dir.glob('lib/**/*') + %w[README.md LICENSE.md]
   spec.require_paths = ['lib']
 
-  spec.add_dependency 'patron', '>= 0.4.2'
+  spec.metadata['rubygems_mfa_required'] = 'true'
+
+  spec.add_dependency 'faraday', '~> 2.0'
+  spec.add_dependency 'patron', '>= 1.1'
 end
