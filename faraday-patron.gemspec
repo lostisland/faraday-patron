@@ -25,5 +25,5 @@ Gem::Specification.new do |spec|
   spec.metadata['rubygems_mfa_required'] = 'true'
 
   spec.add_dependency 'faraday', '~> 2.0'
-  spec.add_dependency 'patron', '>= 1.1'
+  spec.add_dependency 'patron', '~> 1.2'
 end

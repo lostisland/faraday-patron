@@ -3,12 +3,6 @@
 source 'https://rubygems.org'
 gemspec
 
-# PATRON_GIT=<ref> runs the specs against Patron from its repository, for what is not released yet
-patron_ref = ENV.fetch('PATRON_GIT', '')
-unless patron_ref.empty?
-  gem 'patron', git: 'https://github.com/toland/patron.git', ref: patron_ref
-end
-
 gem 'rake', '~> 13.0'
 gem 'rspec', '~> 3.13'
 gem 'simplecov', '~> 0.22'

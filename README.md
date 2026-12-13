@@ -22,7 +22,7 @@ Or install them yourself as:
 
 ## Usage
 
-The adapter needs Faraday 2 and Patron 1.1 or newer:
+The adapter needs Faraday 2 and Patron 1.2 or newer:
 
 ```ruby
 require 'faraday/patron'
@@ -45,8 +45,7 @@ Otherwise it behaves like Faraday's default Net::HTTP adapter: no redirects, `op
 whole transfer), a decompressed body, and only the proxy Faraday gives. Not supported: `ssl.max_version`,
 `ssl.ciphers`, `ssl.hostname`, `ssl.verify_depth`, `write_timeout`, `bind` and parallel requests. A
 Content-Encoding libcurl doesn't know fails the request; turn `automatic_content_encoding` off in the
-block for servers that send one. A `no_proxy` in the environment is honoured by libcurl even for a proxy
-given to Faraday explicitly.
+block for servers that send one.
 
 ### SSL options
 
@@ -54,7 +53,7 @@ given to Faraday explicitly.
 |---|---|---|
 | `verify: false`, `verify_mode: OpenSSL::SSL::VERIFY_NONE` | | `insecure` - nothing is verified |
 | `verify_hostname: false` | | `verify_hostname = false` - the CA is still verified |
-| `ca_file` | path of a PEM bundle of CA certificates | `cert_bundle_path` (`cacert` in Patron 1.1) |
+| `ca_file` | path of a PEM bundle of CA certificates | `cert_bundle_path` |
 | `ca_path` | path of a directory of hashed CA certificates (`openssl rehash`) | `cert_directory_path` |
 | `cert_store` | any of those two paths, PEM text, or an `OpenSSL::X509::Store` | `cert_bundle_path`, `cert_directory_path`, `cert_bundle` or `cert_store` |
 | `client_cert`, `client_key` | an OpenSSL object, PEM text, or the path of a PEM file | `client_cert`/`client_key`, or `ssl_cert`/`ssl_key` for a path |
@@ -69,21 +68,11 @@ Prefer giving your CAs as files or PEM text. An `OpenSSL::X509::Store` works, fo
 sending the request, so such requests never reuse a connection, and a client certificate is presented
 before the server has been checked. A store that refuses the server raises `Faraday::SSLError`.
 
-A store, PEM text, `ca_path`, `verify_hostname: false`, and a client certificate or key given as an
-object or PEM text need the Patron release after 1.1. Patron 1.1 silently ignores options it doesn't
-know, so the adapter raises `Faraday::Error` for these rather than send the request without them. With
-Patron 1.1 the read timeout also covers connecting and sending the body.
-
 ## Development
 
 After checking out the repo, run `bin/setup` to install dependencies. Then, run `bin/test` to run the tests. You can also run `bin/console` for an interactive prompt that will allow you to experiment.
 
-The specs start Puma servers of their own. To run them against Patron's unreleased master:
-
-    $ PATRON_GIT=master bundle install
-    $ PATRON_GIT=master bundle exec rspec
-
-CI also runs Faraday's own integration specs with Patron as the default adapter, against httpbin and
+The specs start Puma servers of their own. CI also runs Faraday's own integration specs with Patron as the default adapter, against httpbin and
 two proxies. Locally that needs Docker:
 
     $ docker compose -f spec/faraday_integration/compose.yml run --rm specs

@@ -28,20 +28,13 @@ jobs:
         run: bundle exec rubocop --format progress
 
   test:
-    name: Specs - Ruby ${{ matrix.ruby }}, Patron ${{ matrix.patron || 'release' }}
+    name: Specs - Ruby ${{ matrix.ruby }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         # The oldest Ruby both Patron and Faraday support, and the newest
         ruby: ['3.3', '4.0']
-        patron: ['']
-        include:
-          # What Patron has not released yet: the specs tagged :next_patron run against it
-          - ruby: '4.0'
-            patron: master
-    env:
-      PATRON_GIT: ${{ matrix.patron }}
 
     steps:
       - uses: actions/checkout@v7
@@ -61,15 +54,9 @@ jobs:
         run: bundle exec rspec
 
   faraday-integration:
-    name: Faraday's integration specs, Patron ${{ matrix.patron || 'release' }}
+    name: Faraday's integration specs
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        patron: ['', master]
-    env:
-      PATRON_GIT: ${{ matrix.patron }}
     # In a container, so that the services are reachable by name and the proxies can reach the HTTPS
     # server the specs start, as in Faraday's own integration-tests.yml (and compose.yml locally)
     container: ruby:4.0

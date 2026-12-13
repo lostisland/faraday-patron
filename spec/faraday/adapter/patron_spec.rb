@@ -92,13 +92,17 @@ RSpec.describe Faraday::Adapter::Patron do
     end
 
     it 'refuses a header with a CR or LF in it rather than send the header it would start' do
-      expect { conn.get('/test', nil, 'X-A' => "a\r\nX-Injected: 1") }.to raise_error(ArgumentError, /CR or LF/)
-      expect { conn.get('/test', nil, "X-A\nX-Injected: 1" => 'a') }.to raise_error(ArgumentError, /CR or LF/)
+      expect { conn.get('/test', nil, 'X-A' => "a\r\nX-Injected: 1") }.to raise_error(ArgumentError, /CR, LF or NUL/)
+      expect { conn.get('/test', nil, "X-A\nX-Injected: 1" => 'a') }.to raise_error(ArgumentError, /CR, LF or NUL/)
     end
 
-    it 'sends OPTIONS and TRACE' do
+    it 'sends OPTIONS with or without a body, and TRACE without one' do
       expect(readback(conn.options('/test').body).request_method).to eq('OPTIONS')
+      echoed = readback(conn.run_request(:options, '/test', 'the body', 'Content-Type' => 'text/plain').body)
+      expect([echoed.request_method, echoed.body]).to eq(['OPTIONS', 'the body'])
+
       expect(readback(conn.trace('/test').body).request_method).to eq('TRACE')
+      expect { conn.run_request(:trace, '/test', 'the body', nil) }.to raise_error(ArgumentError, /TRACE/)
     end
 
     it 'sends a HEAD request and gives an empty body' do
@@ -260,7 +264,7 @@ RSpec.describe Faraday::Adapter::Patron do
       expect(response.body.bytesize).to eq(6 * 1024)
     end
 
-    it 'does not count connecting against the read timeout', :next_patron do
+    it 'does not count connecting against the read timeout' do
       # Accepts the connection and never answers the TLS handshake
       server = TCPServer.new('127.0.0.1', 0)
       conn = connection("https://127.0.0.1:#{server.addr[1]}", request: { open_timeout: 1.5, read_timeout: 0.2 })
@@ -272,7 +276,7 @@ RSpec.describe Faraday::Adapter::Patron do
       server&.close
     end
 
-    it 'does not count a slow upload against the read timeout', :next_patron do
+    it 'does not count a slow upload against the read timeout' do
       slow_body = Class.new do
         def initialize = @chunks = Array.new(6) { 'x' * 1024 }
         def size = 6 * 1024
@@ -318,7 +322,7 @@ RSpec.describe Faraday::Adapter::Patron do
       expect(connection(https_url, ssl: { ca_file: ca_file }).get('/test').status).to eq(200)
     end
 
-    it 'verifies the certificate against ca_path', :next_patron do
+    it 'verifies the certificate against ca_path' do
       with_ca_directory do |dir|
         expect(connection(https_url, ssl: { ca_path: dir }).get('/test').status).to eq(200)
       end
@@ -341,7 +345,7 @@ RSpec.describe Faraday::Adapter::Patron do
       expect { conn.get('/test') }.to raise_error(Faraday::SSLError)
     end
 
-    it 'checks the host name unless verify_hostname is false', :next_patron do
+    it 'checks the host name unless verify_hostname is false' do
       url = "https://127.0.0.1:#{HTTPS_PORT}"
 
       expect { connection(url, ssl: { ca_file: ca_file }).get('/test') }.to raise_error(Faraday::SSLError, /127\.0\.0\.1/)
@@ -365,7 +369,7 @@ RSpec.describe Faraday::Adapter::Patron do
         expect { connection(mtls_url, ssl: { ca_file: ca_file }).get('/peercert') }.to raise_error(Faraday::Error)
       end
 
-      it 'presents a certificate and key given as OpenSSL objects or as PEM text', :next_patron do
+      it 'presents a certificate and key given as OpenSSL objects or as PEM text' do
         [{ client_cert: cert, client_key: key }, { client_cert: cert.to_pem, client_key: key.private_to_pem }].each do |ssl|
           expect(connection(mtls_url, ssl: { ca_file: ca_file, **ssl }).get('/peercert').body).to include('CN=patron-test-client')
         end
@@ -380,7 +384,7 @@ RSpec.describe Faraday::Adapter::Patron do
         expect(conn.get('/peercert').body).to include('CN=patron-test-client')
       end
 
-      it 'presents one along with a store as cert_store', :next_patron do
+      it 'presents one along with a store as cert_store' do
         store = OpenSSL::X509::Store.new.tap { |s| s.add_cert(ca) }
         conn = connection(mtls_url, ssl: { cert_store: store, client_cert: cert, client_key: key })
 
@@ -396,7 +400,7 @@ RSpec.describe Faraday::Adapter::Patron do
         expect(connection(https_url, ssl: { cert_store: Pathname(ca_file) }).get('/test').status).to eq(200)
       end
 
-      it 'takes a directory of hashed CA certificates, or the PEM text of a bundle', :next_patron do
+      it 'takes a directory of hashed CA certificates, or the PEM text of a bundle' do
         with_ca_directory do |dir|
           expect(connection(https_url, ssl: { cert_store: dir }).get('/test').status).to eq(200)
         end
@@ -414,18 +418,18 @@ RSpec.describe Faraday::Adapter::Patron do
           .to raise_error(ArgumentError, /cert_store/)
       end
 
-      it 'verifies the certificate against an OpenSSL::X509::Store', :next_patron do
+      it 'verifies the certificate against an OpenSSL::X509::Store' do
         expect(connection(https_url, ssl: { cert_store: store }).get('/test').status).to eq(200)
       end
 
-      it 'does not trust what libcurl trusts by default instead', :next_patron do
+      it 'does not trust what libcurl trusts by default instead' do
         default_store = OpenSSL::X509::Store.new.tap(&:set_default_paths)
 
         expect { connection(https_url, ssl: { cert_store: default_store }).get('/test') }
           .to raise_error(Faraday::SSLError) { |e| expect(e.wrapped_exception).to be_a(Patron::CertificateVerificationError) }
       end
 
-      it 'checks the host name with a store unless verify_hostname is false', :next_patron do
+      it 'checks the host name with a store unless verify_hostname is false' do
         url = "https://127.0.0.1:#{HTTPS_PORT}"
 
         expect { connection(url, ssl: { cert_store: store }).get('/test') }.to raise_error(Faraday::SSLError, /127\.0\.0\.1/)
@@ -434,7 +438,7 @@ RSpec.describe Faraday::Adapter::Patron do
 
       # Patron verifies each connection with a store, and so never reuses one, where libcurl keeps
       # the connection it verified against a CA file
-      it 'verifies every connection with a store, and leaves a path to libcurl', :next_patron do
+      it 'verifies every connection with a store, and leaves a path to libcurl' do
         client_ports = lambda do |cert_store|
           conn = connection(https_url, ssl: { cert_store: cert_store })
           Array.new(2) { readback(conn.get('/test').body).client_port }.uniq.size
@@ -444,7 +448,7 @@ RSpec.describe Faraday::Adapter::Patron do
         expect(client_ports.call(ca_file)).to eq(1)
       end
 
-      it 'lets a store from Faraday replace a CA file from the configuration block', :next_patron do
+      it 'lets a store from Faraday replace a CA file from the configuration block' do
         conn = connection(https_url, ssl: { cert_store: OpenSSL::X509::Store.new }) { |session| session.cert_bundle_path = ca_file }
 
         expect { conn.get('/test') }.to raise_error(Faraday::SSLError, /cert_store/)
@@ -454,17 +458,6 @@ RSpec.describe Faraday::Adapter::Patron do
         conn = connection(https_url, ssl: { cert_store: OpenSSL::X509::Store.new, ca_file: ca_file })
 
         expect(conn.get('/test').status).to eq(200)
-      end
-    end
-  end
-
-  describe 'with a Patron that lacks the newer SSL options' do
-    before { skip 'this Patron has them' if NEXT_PATRON }
-
-    it 'refuses the options it would otherwise leave out, rather than trust the system CAs' do
-      [{ cert_store: OpenSSL::X509::Store.new }, { ca_path: certs }, { verify_hostname: false },
-       { cert_store: File.read(ca_file) }].each do |ssl|
-        expect { connection(https_url, ssl: ssl).get('/test') }.to raise_error(Faraday::Error, /needs a newer Patron/)
       end
     end
   end
@@ -481,6 +474,20 @@ RSpec.describe Faraday::Adapter::Patron do
 
     it 'raises ConnectionFailed when the proxy Faraday gives can not be reached' do
       expect { connection(http_url, proxy: 'http://127.0.0.1:1').get('/test') }.to raise_error(Faraday::ConnectionFailed)
+    end
+
+    it 'does not let no_proxy in the environment bypass the proxy Faraday gives' do
+      original = ENV.to_h.slice('no_proxy', 'NO_PROXY')
+      ENV['no_proxy'] = ENV['NO_PROXY'] = 'localhost'
+
+      with_connect_proxy do |proxy, heads|
+        conn = connection(https_url, proxy: "http://#{proxy}", ssl: { ca_file: ca_file })
+
+        expect(conn.get('/test').status).to eq(200)
+        expect(heads.pop(timeout: 1)).to start_with("CONNECT localhost:#{HTTPS_PORT}")
+      end
+    ensure
+      %w[no_proxy NO_PROXY].each { |name| original.key?(name) ? ENV[name] = original[name] : ENV.delete(name) }
     end
 
     it 'does not let libcurl pick a proxy from the environment by itself' do

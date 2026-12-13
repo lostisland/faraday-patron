@@ -34,16 +34,6 @@ UNSUPPORTED = {
     'on_data is called with what has arrived, which may be several of the chunks the server sent'
 }.freeze
 
-# What needs the SSL options that came after Patron 1.1 (see Faraday::Adapter::Patron::PATRON_FEATURES)
-NEXT_PATRON = Patron::Session.method_defined?(:cert_store=)
-NEEDS_NEXT_PATRON = [
-  'Faraday::SSLOptions custom CA accepts the certificate when the CA is given as cert_store',
-  'Faraday::SSLOptions hostname verification accepts a mismatching hostname when verify_hostname is false',
-  'Faraday::SSLOptions hostname verification still verifies the CA when verify_hostname is false',
-  'Faraday::SSLOptions client certificates accepts clients presenting a certificate signed by the expected CA',
-  'Faraday::SSLOptions client certificates rejects clients presenting a certificate signed by another CA'
-].freeze
-
 RSpec.configure do |config|
   config.include Faraday::HelperMethods
   config.disable_monkey_patching!
@@ -52,9 +42,6 @@ RSpec.configure do |config|
   config.before do |example|
     reason = UNSUPPORTED[example.full_description]
     skip(reason) if reason
-    if !NEXT_PATRON && NEEDS_NEXT_PATRON.include?(example.full_description)
-      skip("needs a Patron newer than #{Patron::VERSION}")
-    end
   end
 
   config.before(:suite) do

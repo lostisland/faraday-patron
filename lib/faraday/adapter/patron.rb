@@ -13,7 +13,7 @@ module Faraday
     # Sessions are set up to behave like Faraday's Net::HTTP adapter: no redirects, 60 second open and
     # read timeouts (the read timeout bounds the wait for each piece of the response, not the whole
     # transfer), a decompressed body, and no proxy other than the one Faraday gives. See the README for
-    # how the `ssl` options map onto libcurl, and for what needs a Patron newer than 1.1.
+    # how the `ssl` options map onto libcurl.
     class Patron < Faraday::Adapter
       DEFAULT_OPEN_TIMEOUT = 60
       DEFAULT_READ_TIMEOUT = 60
@@ -29,21 +29,6 @@ module Faraday
 
       STATUS_LINE_RE = /\A\S+\s+\d{3}\s*(.*?)\s*\z/m
       CHARSET_RE = /;\s*charset\s*=\s*"?([^";\s]+)/i
-
-      # Request options that only a Patron newer than 1.1 has, with the Faraday option that needs each.
-      # Patron 1.1 ignores options it does not know, and without these a request would trust the
-      # system CAs, or present no client certificate
-      PATRON_FEATURES = {
-        verify_hostname: 'ssl.verify_hostname = false',
-        cert_directory_path: 'ssl.ca_path, or a directory as ssl.cert_store',
-        cert_bundle: 'PEM text as ssl.cert_store',
-        cert_store: 'an OpenSSL::X509::Store as ssl.cert_store',
-        client_cert: 'ssl.client_cert as an object or PEM text',
-        client_key: 'ssl.client_key as an object or PEM text'
-      }.freeze
-
-      # cacert in Patron 1.1, which does not have the new name; the old one warns in later Patrons
-      CERT_BUNDLE_PATH = ::Patron::Session.method_defined?(:cert_bundle_path=) ? :cert_bundle_path : :cacert
 
       def initialize(app = nil, opts = {}, &)
         super
@@ -93,7 +78,8 @@ module Faraday
       private
 
       def perform(session, env)
-        headers = request_headers(session, env)
+        # Patron merges these over the Session's headers whatever their case, and refuses a CR or LF
+        headers = env.request_headers.to_hash
         options = request_options(session, env, headers)
         transfer(session, env, headers, options)
       rescue ::Patron::TimeoutError => e
@@ -134,18 +120,6 @@ module Faraday
         save_response(env, stats.status, +'', head, reason_phrase(stats.status_line))
       end
 
-      # Patron merges the Session's headers under the request's by exact name, so a request header takes
-      # the spelling of a Session header that differs only in case, to replace it. libcurl sends headers
-      # as they are, so a CR or LF would start another one; Net::HTTP refuses those too
-      def request_headers(session, env)
-        session_names = session.headers.keys.to_h { |name| [name.to_s.downcase, name] }
-        env.request_headers.to_hash.to_h do |name, value|
-          raise ArgumentError, "header #{name} has a CR or LF in it" if "#{name}#{value}".match?(/[\r\n]/)
-
-          [session_names.fetch(name.to_s.downcase, name), value]
-        end
-      end
-
       # Only what Faraday sets explicitly, so that the Session's settings stay in force for the rest
       def request_options(session, env, headers)
         options = {}
@@ -166,6 +140,8 @@ module Faraday
 
         if request.proxy
           options[:proxy] = proxy_url(request.proxy)
+          # Faraday has checked no_proxy in the environment already; libcurl would bypass the proxy for it
+          options[:no_proxy] = ''
         elsif session.proxy.nil?
           # Faraday has read the proxy variables of the environment already; this stops libcurl doing it
           options[:proxy] = ''
@@ -175,20 +151,11 @@ module Faraday
         options[:automatic_content_encoding] = false if header?(headers, 'Range')
 
         ssl_options(env.ssl, options) if env.url.scheme == 'https' && env.ssl
-        check_patron_features(options)
         options
       end
 
       def header?(headers, name)
         headers.any? { |key, _| key.to_s.casecmp?(name) }
-      end
-
-      def check_patron_features(options)
-        options.each_key do |name|
-          next unless PATRON_FEATURES.key?(name) && !::Patron::Session.method_defined?(:"#{name}=")
-
-          raise Faraday::Error, "#{PATRON_FEATURES.fetch(name)} needs a newer Patron than #{::Patron::VERSION}"
-        end
       end
 
       def ssl_options(ssl, options)
@@ -215,7 +182,7 @@ module Faraday
       # ca_file and ca_path win over cert_store. A store is the Session's cert_store; a path or PEM text
       # goes to libcurl, PEM text from memory and a directory as its CA path
       def ca_options(ssl, options)
-        options[CERT_BUNDLE_PATH] = ssl.ca_file.to_s if ssl.ca_file
+        options[:cert_bundle_path] = ssl.ca_file.to_s if ssl.ca_file
         options[:cert_directory_path] = ssl.ca_path.to_s if ssl.ca_path
         store = ssl.cert_store
         return if store.nil? || ssl.ca_file || ssl.ca_path
@@ -227,7 +194,7 @@ module Faraday
         elsif File.directory?(store)
           options[:cert_directory_path] = store.to_s
         elsif File.file?(store)
-          options[CERT_BUNDLE_PATH] = store.to_s
+          options[:cert_bundle_path] = store.to_s
         else
           raise ArgumentError, "ssl.cert_store #{store.to_s.inspect} is neither a CA bundle, nor a directory of CAs, " \
                                'nor PEM text'
@@ -322,9 +289,9 @@ module Faraday
         phrase unless phrase.nil? || phrase.empty?
       end
 
-      # Patron::CertificateVerificationError is what a Session#cert_store raises; Patron 1.1 does not have it
+      # Patron::CertificateVerificationError is what a Session#cert_store raises
       def ssl_error?(error)
-        (defined?(::Patron::CertificateVerificationError) && error.is_a?(::Patron::CertificateVerificationError)) ||
+        error.is_a?(::Patron::CertificateVerificationError) ||
           SSL_CURL_CODES.include?(error.curl_code) ||
           (SEND_RECV_CURL_CODES.include?(error.curl_code) && error.message.match?(TLS_LAYER_ERROR_RE))
       end

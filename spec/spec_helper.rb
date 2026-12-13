@@ -36,16 +36,8 @@ rescue Errno::ECONNREFUSED
   retry
 end
 
-# Patron 1.1 does not have Session#cert_store, nor the other SSL options that came with it, and its
-# read_timeout covers connecting and uploading. Specs tagged :next_patron need what came after it
-NEXT_PATRON = Patron::Session.method_defined?(:cert_store=)
-
 RSpec.configure do |config|
   config.example_status_persistence_file_path = '.rspec_status'
   config.expect_with(:rspec) { |c| c.syntax = :expect }
   config.order = :random
-
-  config.before(:each, :next_patron) do
-    skip "needs a Patron newer than #{Patron::VERSION} (PATRON_GIT=master bundle install)" unless NEXT_PATRON
-  end
 end
