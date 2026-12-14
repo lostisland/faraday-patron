@@ -184,6 +184,18 @@ RSpec.describe Faraday::Adapter::Patron do
       expect(response.headers['Content-Encoding']).to eq('deflate')
       expect(Zlib::Inflate.inflate(response.body)).to start_with('Some highly compressible data')
     end
+
+    it 'drops Content-Encoding when an Accept-Encoding from the configuration block has libcurl decompress' do
+      conn = connection do |session|
+        session.automatic_content_encoding = false
+        session.headers['Accept-Encoding'] = 'gzip, deflate'
+      end
+
+      response = conn.get('/deflate-compressed')
+
+      expect(response.body).to start_with('Some highly compressible data')
+      expect(response.headers['Content-Encoding']).to be_nil
+    end
   end
 
   describe 'streaming with on_data' do
@@ -352,11 +364,26 @@ RSpec.describe Faraday::Adapter::Patron do
       expect(connection(url, ssl: { ca_file: ca_file, verify_hostname: false }).get('/test').status).to eq(200)
     end
 
+    it 'lets verify_hostname: true or verify: true override a configuration block that turned the check off' do
+      url = "https://127.0.0.1:#{HTTPS_PORT}"
+      [{ verify_hostname: true }, { verify: true }].each do |ssl|
+        conn = connection(url, ssl: { ca_file: ca_file, **ssl }) { |session| session.verify_hostname = false }
+
+        expect { conn.get('/test') }.to raise_error(Faraday::SSLError, /127\.0\.0\.1/)
+      end
+    end
+
     it 'requires a TLS version with min_version' do
       [:TLS1_2, 'TLSv1_2', OpenSSL::SSL::TLS1_2_VERSION].each do |version|
         expect(connection(https_url, ssl: { ca_file: ca_file, min_version: version }).get('/test').status).to eq(200)
       end
       expect { connection(https_url, ssl: { min_version: :SSL3 }).get('/test') }.to raise_error(ArgumentError, /SSL3/)
+    end
+
+    it "takes Net::HTTP's SSLv23 and TLS as any version" do
+      %w[SSLv23 TLS].each do |version|
+        expect(connection(https_url, ssl: { ca_file: ca_file, version: version }).get('/test').status).to eq(200)
+      end
     end
 
     describe 'client certificates' do
@@ -373,6 +400,13 @@ RSpec.describe Faraday::Adapter::Patron do
         [{ client_cert: cert, client_key: key }, { client_cert: cert.to_pem, client_key: key.private_to_pem }].each do |ssl|
           expect(connection(mtls_url, ssl: { ca_file: ca_file, **ssl }).get('/peercert').body).to include('CN=patron-test-client')
         end
+      end
+
+      it 'presents a certificate followed by its chain' do
+        chain = OpenSSL::X509::Certificate.new(File.read(File.join(certs, 'client_ca.pem')))
+        conn = connection(mtls_url, ssl: { ca_file: ca_file, client_cert: [cert, chain], client_key: key })
+
+        expect(conn.get('/peercert').body).to include('CN=patron-test-client')
       end
 
       it 'presents a certificate and key given as paths' do
@@ -395,29 +429,6 @@ RSpec.describe Faraday::Adapter::Patron do
     describe 'cert_store' do
       let(:store) { OpenSSL::X509::Store.new.tap { |s| s.add_cert(ca) } }
 
-      it 'takes the path of a CA bundle, as libcurl does' do
-        expect(connection(https_url, ssl: { cert_store: ca_file }).get('/test').status).to eq(200)
-        expect(connection(https_url, ssl: { cert_store: Pathname(ca_file) }).get('/test').status).to eq(200)
-      end
-
-      it 'takes a directory of hashed CA certificates, or the PEM text of a bundle' do
-        with_ca_directory do |dir|
-          expect(connection(https_url, ssl: { cert_store: dir }).get('/test').status).to eq(200)
-        end
-        expect(connection(https_url, ssl: { cert_store: File.read(ca_file) }).get('/test').status).to eq(200)
-      end
-
-      it 'verifies against nothing else when given a path to another CA' do
-        other = File.join(certs, 'client_ca.pem')
-
-        expect { connection(https_url, ssl: { cert_store: other }).get('/test') }.to raise_error(Faraday::SSLError)
-      end
-
-      it 'refuses a path that is not there' do
-        expect { connection(https_url, ssl: { cert_store: '/nonexistent/ca.pem' }).get('/test') }
-          .to raise_error(ArgumentError, /cert_store/)
-      end
-
       it 'verifies the certificate against an OpenSSL::X509::Store' do
         expect(connection(https_url, ssl: { cert_store: store }).get('/test').status).to eq(200)
       end
@@ -438,14 +449,14 @@ RSpec.describe Faraday::Adapter::Patron do
 
       # Patron verifies each connection with a store, and so never reuses one, where libcurl keeps
       # the connection it verified against a CA file
-      it 'verifies every connection with a store, and leaves a path to libcurl' do
-        client_ports = lambda do |cert_store|
-          conn = connection(https_url, ssl: { cert_store: cert_store })
+      it 'verifies every connection with a store, where libcurl reuses one verified against ca_file' do
+        client_ports = lambda do |ssl|
+          conn = connection(https_url, ssl: ssl)
           Array.new(2) { readback(conn.get('/test').body).client_port }.uniq.size
         end
 
-        expect(client_ports.call(store)).to eq(2)
-        expect(client_ports.call(ca_file)).to eq(1)
+        expect(client_ports.call(cert_store: store)).to eq(2)
+        expect(client_ports.call(ca_file: ca_file)).to eq(1)
       end
 
       it 'lets a store from Faraday replace a CA file from the configuration block' do

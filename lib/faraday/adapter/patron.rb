@@ -27,7 +27,6 @@ module Faraday
       SEND_RECV_CURL_CODES = [55, 56].freeze
       TLS_LAYER_ERROR_RE = /SSL routines|\balert\b|\bTLS\b/i
 
-      STATUS_LINE_RE = /\A\S+\s+\d{3}\s*(.*?)\s*\z/m
       CHARSET_RE = /;\s*charset\s*=\s*"?([^";\s]+)/i
 
       def initialize(app = nil, opts = {}, &)
@@ -108,7 +107,7 @@ module Faraday
         on_data = env.request.on_data
         received = 0
         head = decoded = nil
-        stats = session.stream(env.method, env.url.to_s, headers, **options) do |stream|
+        session.stream(env.method, env.url.to_s, headers, **options) do |stream|
           head, decoded = response_headers(stream, decoding)
           env.status = stream.status
           env.reason_phrase = reason_phrase(stream.status_line)
@@ -117,7 +116,7 @@ module Faraday
         end
         on_data.call(+'', 0, env) if received.zero?
         head['Content-Length'] = received.to_s if decoded
-        save_response(env, stats.status, +'', head, reason_phrase(stats.status_line))
+        save_response(env, env.status, +'', head, env.reason_phrase)
       end
 
       # Only what Faraday sets explicitly, so that the Session's settings stay in force for the rest
@@ -126,7 +125,7 @@ module Faraday
         unless env.body.nil?
           options[:data] = env.body
           # libcurl would give a body without a Content-Type the form type; an empty header is not sent
-          headers['Content-Type'] = '' unless [headers, session.headers].any? { |h| header?(h, 'Content-Type') }
+          headers['Content-Type'] = '' unless header('Content-Type', headers, session.headers)
         end
 
         request = env.request
@@ -148,82 +147,70 @@ module Faraday
         end
 
         # A byte range of the compressed body can not be decompressed
-        options[:automatic_content_encoding] = false if header?(headers, 'Range')
+        options[:automatic_content_encoding] = false if header('Range', headers, session.headers)
 
         ssl_options(env.ssl, options) if env.url.scheme == 'https' && env.ssl
         options
       end
 
-      def header?(headers, name)
-        headers.any? { |key, _| key.to_s.casecmp?(name) }
+      # The value of a header in the first of the hashes that has it whatever its case, as Patron merges them
+      def header(name, *hashes)
+        hashes.each { |hash| hash.each { |key, value| return value if key.to_s.casecmp?(name) } }
+        nil
       end
 
       def ssl_options(ssl, options)
-        if insecure?(ssl)
-          options[:insecure] = true
-        else
-          options[:insecure] = false if ssl.verify_mode || ssl.verify == true
-          options[:verify_hostname] = false if ssl.verify_hostname == false
-          ca_options(ssl, options)
+        # verify_mode wins over verify, as with Net::HTTP. 0 is OpenSSL::SSL::VERIFY_NONE
+        verify = ssl.verify_mode ? !ssl.verify_mode.zero? : ssl.verify
+        unless verify.nil?
+          options[:insecure] = !verify
+          # Verifying the certificate means its host name too, unless verify_hostname says otherwise
+          options[:verify_hostname] = !options[:insecure]
         end
+        options[:verify_hostname] = ssl.verify_hostname unless ssl.verify_hostname.nil?
+        ca_options(ssl, options) unless options[:insecure]
 
         client_cert(ssl.client_cert, options)
         client_key(ssl.client_key, options)
 
-        version = ssl.min_version || ssl.version
-        options[:ssl_version] = tls_version(version) if version
-      end
-
-      # verify_mode wins over verify, as with Net::HTTP. 0 is OpenSSL::SSL::VERIFY_NONE
-      def insecure?(ssl)
-        ssl.verify_mode ? ssl.verify_mode.zero? : ssl.verify == false
-      end
-
-      # ca_file and ca_path win over cert_store. A store is the Session's cert_store; a path or PEM text
-      # goes to libcurl, PEM text from memory and a directory as its CA path
-      def ca_options(ssl, options)
-        options[:cert_bundle_path] = ssl.ca_file.to_s if ssl.ca_file
-        options[:cert_directory_path] = ssl.ca_path.to_s if ssl.ca_path
-        store = ssl.cert_store
-        return if store.nil? || ssl.ca_file || ssl.ca_path
-
-        if !store.is_a?(String) && !store.is_a?(Pathname)
-          options[:cert_store] = store
-        elsif pem?(store)
-          options[:cert_bundle] = store
-        elsif File.directory?(store)
-          options[:cert_directory_path] = store.to_s
-        elsif File.file?(store)
-          options[:cert_bundle_path] = store.to_s
-        else
-          raise ArgumentError, "ssl.cert_store #{store.to_s.inspect} is neither a CA bundle, nor a directory of CAs, " \
-                               'nor PEM text'
+        if (version = tls_version(ssl.min_version || ssl.version))
+          options[:ssl_version] = version
         end
       end
 
-      # A String is a path, unless it is the certificate or key itself
+      # ca_file and ca_path win over cert_store, and replace the CAs libcurl was built with
+      def ca_options(ssl, options)
+        options[:cert_bundle_path] = ssl.ca_file if ssl.ca_file
+        options[:cert_directory_path] = ssl.ca_path if ssl.ca_path
+        options[:cert_store] = ssl.cert_store if ssl.cert_store && !ssl.ca_file && !ssl.ca_path
+      end
+
+      # A certificate, followed by its chain as with Net::HTTP's extra_chain_cert, or the path of a PEM file
       def client_cert(cert, options)
         return if cert.nil?
-        return options[:ssl_cert] = cert.to_s if (cert.is_a?(String) || cert.is_a?(Pathname)) && !pem?(cert)
+        return options[:ssl_cert] = cert if path?(cert)
 
-        options[:client_cert] = cert.is_a?(String) ? cert : cert.to_pem
+        options[:client_cert] = Array(cert).map { |c| c.is_a?(String) ? c : c.to_pem }.join
         options[:ssl_cert_type] = 'PEM'
       end
 
       def client_key(key, options)
-        if key.is_a?(String) || key.is_a?(Pathname)
-          pem?(key) ? options[:client_key] = key : options[:ssl_key] = key.to_s
-        elsif key
-          options[:client_key] = key.private_to_pem
-        end
+        return if key.nil?
+        return options[:ssl_key] = key if path?(key)
+
+        options[:client_key] = key.is_a?(String) ? key : key.private_to_pem
       end
 
-      def pem?(value)
-        value.is_a?(String) && value.include?('-----BEGIN ')
+      # A String is a path, unless it is the certificate or key itself
+      def path?(value)
+        value.is_a?(Pathname) || (value.is_a?(String) && !value.include?('-----BEGIN '))
       end
 
-      # :TLS1_2, 'TLSv1_2' or OpenSSL::SSL::TLS1_2_VERSION (0x0303) and the like
+      # :TLS1_2, 'TLSv1_2' or OpenSSL::SSL::TLS1_2_VERSION (0x0303) and the like. Net::HTTP's 'SSLv23'
+      # and 'TLS' are any version, which is no constraint
       def tls_version(version)
+        return if version.nil? || version.to_s.upcase.match?(/\A(?:SSLV23|TLS)\z/)
+
         minor = version - 0x0301 if version.is_a?(Integer)
         minor ||= Regexp.last_match(1).to_i if version.to_s.upcase =~ /\ATLSV?1(?:_([0-3]))?\z/
         raise ArgumentError, "Unsupported TLS version #{version.inspect}" unless (0..3).cover?(minor)
@@ -249,7 +236,7 @@ module Faraday
       # The headers describe the compressed body then, so Content-Encoding goes and Content-Length is
       # left to the caller, as with Net::HTTP
       def response_headers(response, decoding)
-        head = Utils::Headers.new.update(response.headers.to_h)
+        head = Utils::Headers.new.update(response.headers)
         return [head, false] unless decoding && decoded?(response.status, head)
 
         head.delete('Content-Encoding')
@@ -257,12 +244,12 @@ module Faraday
       end
 
       # libcurl decompresses with automatic_content_encoding, which Patron also turns on for a request
-      # that accepts gzip
+      # that accepts gzip, in the Session's headers as well
       def decoding?(session, env, options, headers)
         return false if env.method == :head
 
         options.fetch(:automatic_content_encoding) { session.automatic_content_encoding } ||
-          headers.any? { |name, value| name.to_s.casecmp?('Accept-Encoding') && value.to_s.include?('gzip') }
+          header('Accept-Encoding', headers, session.headers).to_s.include?('gzip')
       end
 
       # A 204 or a 304 has no body, and the headers of a 304 describe the one stored elsewhere
@@ -276,17 +263,15 @@ module Faraday
       # Tagged with the charset the Content-Type names, as Net::HTTP does; binary for none or one Ruby
       # does not know
       def encoded_body(body, headers)
-        charset = headers['Content-Type'].to_s[CHARSET_RE, 1]
-        return body if body.nil? || body.empty? || charset.nil?
-
+        charset = headers['Content-Type'].to_s[CHARSET_RE, 1] or return body
         body.dup.force_encoding(Encoding.find(charset))
       rescue ArgumentError
         body
       end
 
+      # "HTTP/1.1 404 Not Found", or "HTTP/2 404" with no phrase
       def reason_phrase(status_line)
-        phrase = status_line.to_s[STATUS_LINE_RE, 1]
-        phrase unless phrase.nil? || phrase.empty?
+        status_line.to_s.split(' ', 3)[2]
       end
 
       # Patron::CertificateVerificationError is what a Session#cert_store raises

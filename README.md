@@ -44,8 +44,9 @@ Otherwise it behaves like Faraday's default Net::HTTP adapter: no redirects, `op
 `read_timeout` of 60 seconds (the read timeout bounds the wait for each piece of the response, not the
 whole transfer), a decompressed body, and only the proxy Faraday gives. Not supported: `ssl.max_version`,
 `ssl.ciphers`, `ssl.hostname`, `ssl.verify_depth`, `write_timeout`, `bind` and parallel requests. A
-Content-Encoding libcurl doesn't know fails the request; turn `automatic_content_encoding` off in the
-block for servers that send one.
+Content-Encoding libcurl doesn't know fails the request; for servers that send one, turn
+`automatic_content_encoding` off in the block and leave gzip out of the request's Accept-Encoding,
+since Patron has libcurl decompress whenever that asks for gzip.
 
 ### SSL options
 
@@ -55,16 +56,16 @@ block for servers that send one.
 | `verify_hostname: false` | | `verify_hostname = false` - the CA is still verified |
 | `ca_file` | path of a PEM bundle of CA certificates | `cert_bundle_path` |
 | `ca_path` | path of a directory of hashed CA certificates (`openssl rehash`) | `cert_directory_path` |
-| `cert_store` | any of those two paths, PEM text, or an `OpenSSL::X509::Store` | `cert_bundle_path`, `cert_directory_path`, `cert_bundle` or `cert_store` |
-| `client_cert`, `client_key` | an OpenSSL object, PEM text, or the path of a PEM file | `client_cert`/`client_key`, or `ssl_cert`/`ssl_key` for a path |
-| `min_version` (or `version`) | `:TLS1_2`, `'TLSv1_3'`, `OpenSSL::SSL::TLS1_2_VERSION` and the like | `ssl_version` |
+| `cert_store` | an `OpenSSL::X509::Store` | `cert_store` |
+| `client_cert`, `client_key` | an OpenSSL object, PEM text, or the path of a PEM file; `client_cert` may also be an Array of a certificate and its chain | `client_cert`/`client_key`, or `ssl_cert`/`ssl_key` for a path |
+| `min_version` (or `version`) | `:TLS1_2`, `'TLSv1_3'`, `OpenSSL::SSL::TLS1_2_VERSION` and the like; `'SSLv23'` is any | `ssl_version`, a minimum |
 
-The CAs given replace the system ones. `ca_file` and `ca_path` win over `cert_store`, and a
-`cert_store` path that does not exist raises `ArgumentError`. libcurl takes PEM only:
-`OpenSSL::X509::Certificate.new(der).to_pem` converts DER.
+The CAs given replace the system ones, and `ca_file` and `ca_path` win over `cert_store`. libcurl takes
+PEM only: `OpenSSL::X509::Certificate.new(der).to_pem` converts DER. `verify: true` checks the host
+name as well, unless `verify_hostname: false` says otherwise.
 
-Prefer giving your CAs as files or PEM text. An `OpenSSL::X509::Store` works, for CRLs or a
-`verify_callback`, but libcurl can't use one: Patron checks every connection against it before
+Prefer `ca_file` or `ca_path`. A `cert_store` works, for CRLs or a `verify_callback`, but libcurl can't
+use one: Patron checks every connection against it before
 sending the request, so such requests never reuse a connection, and a client certificate is presented
 before the server has been checked. A store that refuses the server raises `Faraday::SSLError`.
 
