@@ -386,6 +386,14 @@ RSpec.describe Faraday::Adapter::Patron do
       end
     end
 
+    it 'allows only the cipher suites given with ciphers' do
+      ['ECDHE+AESGCM', %w[ECDHE+AESGCM ECDHE+CHACHA20]].each do |ciphers|
+        expect(connection(https_url, ssl: { ca_file: ca_file, ciphers: ciphers }).get('/test').status).to eq(200)
+      end
+      expect { connection(https_url, ssl: { ca_file: ca_file, ciphers: 'NOT-A-CIPHER' }).get('/test') }
+        .to raise_error(Faraday::SSLError)
+    end
+
     describe 'client certificates' do
       let(:cert) { OpenSSL::X509::Certificate.new(File.read(File.join(certs, 'client_cert.pem'))) }
       let(:key) { OpenSSL::PKey.read(File.read(File.join(certs, 'client_key.pem')), 'patron') }

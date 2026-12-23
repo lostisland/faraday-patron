@@ -172,6 +172,7 @@ module Faraday
 
         client_cert(ssl.client_cert, options)
         client_key(ssl.client_key, options)
+        options[:ciphers] = ssl.ciphers if ssl.ciphers
 
         if (version = tls_version(ssl.min_version || ssl.version))
           options[:ssl_version] = version
