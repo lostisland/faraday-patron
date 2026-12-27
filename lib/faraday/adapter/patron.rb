@@ -2,126 +2,284 @@
 
 module Faraday
   class Adapter
-    # Patron adapter
+    # The Faraday adapter for Patron, used with `f.adapter :patron` after `require "faraday/patron"`.
+    # A block given to `f.adapter` is called with every new Patron::Session, for any setting Faraday has
+    # no option for; what Faraday sets explicitly wins over it.
+    #
+    # A Session performs one request at a time, so the adapter keeps a pool of them, which makes a
+    # Faraday connection usable from several threads and fibers at once. Each Session keeps its
+    # connections alive, and its cookies when the block turns them on.
+    #
+    # Sessions are set up to behave like Faraday's Net::HTTP adapter: no redirects, 60 second open and
+    # read timeouts (the read timeout bounds the wait for each piece of the response, not the whole
+    # transfer), a decompressed body, and no proxy other than the one Faraday gives. See the README for
+    # how the `ssl` options map onto libcurl.
     class Patron < Faraday::Adapter
-      def build_connection(env)
-        session = ::Patron::Session.new
-        @config_block&.call(session)
-        if (env[:url].scheme == 'https') && env[:ssl]
-          configure_ssl(session, env[:ssl])
-        end
+      DEFAULT_OPEN_TIMEOUT = 60
+      DEFAULT_READ_TIMEOUT = 60
+      # Idle Sessions kept for reuse; `f.adapter :patron, max_idle_sessions: 32` for more
+      DEFAULT_MAX_IDLE_SESSIONS = 8
 
-        if (req = env[:request])
-          configure_timeouts(session, req)
-          configure_proxy(session, req[:proxy])
-        end
+      # The libcurl codes of a failed TLS handshake or certificate check (see libcurl-errors(3))
+      SSL_CURL_CODES = [35, 53, 54, 58, 59, 60, 64, 66, 77, 80, 82, 83, 90, 91, 98].freeze
+      # CURLE_SEND_ERROR and CURLE_RECV_ERROR are TLS errors when TLS says so. Under TLS 1.3 a server
+      # refuses a client certificate after the client's side of the handshake is done, on the first read
+      SEND_RECV_CURL_CODES = [55, 56].freeze
+      TLS_LAYER_ERROR_RE = /SSL routines|\balert\b|\bTLS\b/i
 
-        session
+      CHARSET_RE = /;\s*charset\s*=\s*"?([^";\s]+)/i
+
+      def initialize(app = nil, opts = {}, &)
+        super
+        @max_idle_sessions = @connection_options.fetch(:max_idle_sessions, DEFAULT_MAX_IDLE_SESSIONS)
+        @idle_sessions = []
+        @sessions_lock = Mutex.new
       end
 
       def call(env)
         super
-        # TODO: support streaming requests
-        env[:body] = env[:body].read if env[:body].respond_to? :read
-
-        response = connection(env) do |session|
-          data = env[:body] ? env[:body].to_s : nil
-          session.request(env[:method], env[:url].to_s,
-                          env[:request_headers], data: data)
-        rescue Errno::ECONNREFUSED, ::Patron::ConnectionFailed
-          raise Faraday::ConnectionFailed, $ERROR_INFO
-        end
-
-        if (req = env[:request]).stream_response?
-          warn "Streaming downloads for #{self.class.name} " \
-            'are not yet implemented.'
-          req.on_data.call(response.body, response.body.bytesize)
-        end
-        # Remove the "HTTP/1.1 200", leaving just the reason phrase
-        reason_phrase = response.status_line.gsub(/^.* \d{3} /, '')
-
-        save_response(env, response.status, response.body,
-                      response.headers, reason_phrase)
-
-        @app.call env
-      rescue ::Patron::TimeoutError => e
-        if connection_timed_out_message?(e.message)
-          raise Faraday::ConnectionFailed, e
-        end
-
-        raise Faraday::TimeoutError, e
-      rescue ::Patron::Error => e
-        if e.message.include?('code 407')
-          raise Faraday::ConnectionFailed,
-                %(407 "Proxy Authentication Required ")
-        end
-
-        raise Faraday::ConnectionFailed, e
+        connection(env) { |session| perform(session, env) }
+        @app.call(env)
       end
 
-      if defined?(::Patron::Request::VALID_ACTIONS)
-        # HAX: helps but doesn't work completely
-        # https://github.com/toland/patron/issues/34
-        ::Patron::Request::VALID_ACTIONS.tap do |actions|
-          if actions[0].is_a?(Symbol)
-            actions << :patch unless actions.include? :patch
-            actions << :options unless actions.include? :options
-          else
-            # Patron 0.4.20 and up
-            actions << 'PATCH' unless actions.include? 'PATCH'
-            actions << 'OPTIONS' unless actions.include? 'OPTIONS'
-          end
+      # Yields a Session from the pool, and takes it back afterwards. Without a block the caller
+      # gets one to keep
+      def connection(env)
+        session = @sessions_lock.synchronize { @idle_sessions.pop } || build_connection(env)
+        return session unless block_given?
+
+        begin
+          yield session
+        ensure
+          @sessions_lock.synchronize { @idle_sessions.push(session) if @idle_sessions.size < @max_idle_sessions }
         end
       end
 
-      def configure_ssl(session, ssl)
-        if ssl.fetch(:verify, true)
-          session.cacert = ssl[:ca_file]
-        else
-          session.insecure = true
-        end
+      def build_connection(_env)
+        session = ::Patron::Session.new(
+          max_redirects: 0,
+          timeout: 0,
+          connect_timeout: DEFAULT_OPEN_TIMEOUT,
+          read_timeout: DEFAULT_READ_TIMEOUT,
+          automatic_content_encoding: true
+        )
+        # Faraday sends a User-Agent of its own, and one a request removes should stay removed
+        session.headers.delete('User-Agent')
+        @config_block&.call(session)
+        session
       end
 
-      def configure_timeouts(session, req)
-        return unless req
-
-        if (sec = request_timeout(:read, req))
-          session.timeout = sec
-        end
-
-        return unless (sec = request_timeout(:open, req))
-
-        session.connect_timeout = sec
-      end
-
-      def configure_proxy(session, proxy)
-        return unless proxy
-
-        proxy_uri = proxy[:uri].dup
-        proxy_uri.user = proxy[:user] &&
-                         Utils.escape(proxy[:user]).gsub('+', '%20')
-        proxy_uri.password = proxy[:password] &&
-                             Utils.escape(proxy[:password]).gsub('+', '%20')
-        session.proxy = proxy_uri.to_s
+      # Lets go of the idle Sessions and their connections. The adapter can still be used
+      def close
+        @sessions_lock.synchronize { @idle_sessions.clear }
       end
 
       private
 
-      CURL_TIMEOUT_MESSAGES = [
-        'Connection time-out',
-        'Connection timed out',
-        'Timed out before name resolve',
-        'server connect has timed out',
-        'Resolving timed out',
-        'name lookup timed out',
-        'timed out before SSL',
-        'connect() timed out'
-      ].freeze
+      def perform(session, env)
+        # Patron merges these over the Session's headers whatever their case, and refuses a CR or LF
+        headers = env.request_headers.to_hash
+        options = request_options(session, env, headers)
+        transfer(session, env, headers, options)
+      rescue ::Patron::TimeoutError => e
+        raise Faraday::TimeoutError, e
+      rescue ::Patron::Aborted, ::Patron::TooManyRedirects => e
+        raise Faraday::Error, e
+      rescue ::Patron::Error => e
+        raise Faraday::SSLError, e if ssl_error?(e)
 
-      def connection_timed_out_message?(message)
-        CURL_TIMEOUT_MESSAGES.any? do |curl_message|
-          message.include?(curl_message)
+        raise Faraday::ConnectionFailed, e
+      end
+
+      def transfer(session, env, headers, options)
+        decoding = decoding?(session, env, options, headers)
+        return perform_streaming(session, env, headers, options, decoding) if env.stream_response?
+
+        response = session.request(env.method, env.url.to_s, headers, **options)
+        head, decoded = response_headers(response, decoding)
+        head['Content-Length'] = response.body.bytesize.to_s if decoded
+        body = encoded_body(response.body, head)
+        save_response(env, response.status, body, head, reason_phrase(response.status_line))
+      end
+
+      # The env gets the status and the headers before the body arrives, for on_data to look at
+      def perform_streaming(session, env, headers, options, decoding)
+        on_data = env.request.on_data
+        received = 0
+        head = decoded = nil
+        session.stream(env.method, env.url.to_s, headers, **options) do |stream|
+          head, decoded = response_headers(stream, decoding)
+          env.status = stream.status
+          env.reason_phrase = reason_phrase(stream.status_line)
+          env.response_headers = head.dup
+          stream.each { |chunk| on_data.call(chunk, received += chunk.bytesize, env) }
         end
+        on_data.call(+'', 0, env) if received.zero?
+        head['Content-Length'] = received.to_s if decoded
+        save_response(env, env.status, +'', head, env.reason_phrase)
+      end
+
+      # Only what Faraday sets explicitly, so that the Session's settings stay in force for the rest
+      def request_options(session, env, headers)
+        options = {}
+        unless env.body.nil?
+          options[:data] = env.body
+          # libcurl would give a body without a Content-Type the form type; an empty header is not sent
+          headers['Content-Type'] = '' unless header('Content-Type', headers, session.headers)
+        end
+
+        request = env.request
+        if (open_timeout = request_timeout(:open, request))
+          options[:connect_timeout] = open_timeout
+        end
+        if (read_timeout = request_timeout(:read, request))
+          # nil is Patron's "no limit", where Faraday follows libcurl in using 0
+          options[:read_timeout] = read_timeout.to_f.positive? ? read_timeout : nil
+        end
+
+        if request.proxy
+          options[:proxy] = proxy_url(request.proxy)
+          # Faraday has checked no_proxy in the environment already; libcurl would bypass the proxy for it
+          options[:no_proxy] = ''
+        elsif session.proxy.nil?
+          # Faraday has read the proxy variables of the environment already; this stops libcurl doing it
+          options[:proxy] = ''
+        end
+
+        # A byte range of the compressed body can not be decompressed
+        options[:automatic_content_encoding] = false if header('Range', headers, session.headers)
+
+        ssl_options(env.ssl, options) if env.url.scheme == 'https' && env.ssl
+        options
+      end
+
+      # The value of a header in the first of the hashes that has it whatever its case, as Patron merges them
+      def header(name, *hashes)
+        hashes.each { |hash| hash.each { |key, value| return value if key.to_s.casecmp?(name) } }
+        nil
+      end
+
+      def ssl_options(ssl, options)
+        # verify_mode wins over verify, as with Net::HTTP. 0 is OpenSSL::SSL::VERIFY_NONE
+        verify = ssl.verify_mode ? !ssl.verify_mode.zero? : ssl.verify
+        unless verify.nil?
+          options[:insecure] = !verify
+          # Verifying the certificate means its host name too, unless verify_hostname says otherwise
+          options[:verify_hostname] = !options[:insecure]
+        end
+        options[:verify_hostname] = ssl.verify_hostname unless ssl.verify_hostname.nil?
+        ca_options(ssl, options) unless options[:insecure]
+
+        client_cert(ssl.client_cert, options)
+        client_key(ssl.client_key, options)
+        options[:ciphers] = ssl.ciphers if ssl.ciphers
+
+        if (version = tls_version(ssl.min_version || ssl.version))
+          options[:ssl_version] = version
+        end
+      end
+
+      # ca_file and ca_path win over cert_store, and replace the CAs libcurl was built with
+      def ca_options(ssl, options)
+        options[:cert_bundle_path] = ssl.ca_file if ssl.ca_file
+        options[:cert_directory_path] = ssl.ca_path if ssl.ca_path
+        options[:cert_store] = ssl.cert_store if ssl.cert_store && !ssl.ca_file && !ssl.ca_path
+      end
+
+      # A certificate, followed by its chain as with Net::HTTP's extra_chain_cert, or the path of a PEM file
+      def client_cert(cert, options)
+        return if cert.nil?
+        return options[:ssl_cert] = cert if path?(cert)
+
+        options[:client_cert] = Array(cert).map { |c| c.is_a?(String) ? c : c.to_pem }.join
+        options[:ssl_cert_type] = 'PEM'
+      end
+
+      def client_key(key, options)
+        return if key.nil?
+        return options[:ssl_key] = key if path?(key)
+
+        options[:client_key] = key.is_a?(String) ? key : key.private_to_pem
+      end
+
+      # A String is a path, unless it is the certificate or key itself
+      def path?(value)
+        value.is_a?(Pathname) || (value.is_a?(String) && !value.include?('-----BEGIN '))
+      end
+
+      # :TLS1_2, 'TLSv1_2' or OpenSSL::SSL::TLS1_2_VERSION (0x0303) and the like. Net::HTTP's 'SSLv23'
+      # and 'TLS' are any version, which is no constraint
+      def tls_version(version)
+        return if version.nil? || version.to_s.upcase.match?(/\A(?:SSLV23|TLS)\z/)
+
+        minor = version - 0x0301 if version.is_a?(Integer)
+        minor ||= Regexp.last_match(1).to_i if version.to_s.upcase =~ /\ATLSV?1(?:_([0-3]))?\z/
+        raise ArgumentError, "Unsupported TLS version #{version.inspect}" unless (0..3).cover?(minor)
+
+        "TLSv1_#{minor}"
+      end
+
+      # Faraday has unescaped the credentials, and libcurl unescapes those in a proxy URL
+      def proxy_url(proxy)
+        uri = proxy.uri.dup
+        if proxy.user
+          uri.user = escape_userinfo(proxy.user)
+          uri.password = proxy.password && escape_userinfo(proxy.password)
+        end
+        uri.to_s
+      end
+
+      def escape_userinfo(value)
+        URI.encode_www_form_component(value).gsub('+', '%20')
+      end
+
+      # The headers, with the casing Utils::Headers gives them, and whether the body was decompressed.
+      # The headers describe the compressed body then, so Content-Encoding goes and Content-Length is
+      # left to the caller, as with Net::HTTP
+      def response_headers(response, decoding)
+        head = Utils::Headers.new.update(response.headers)
+        return [head, false] unless decoding && decoded?(response.status, head)
+
+        head.delete('Content-Encoding')
+        [head, !head.delete('Content-Length').nil?]
+      end
+
+      # libcurl decompresses with automatic_content_encoding, which Patron also turns on for a request
+      # that accepts gzip, in the Session's headers as well
+      def decoding?(session, env, options, headers)
+        return false if env.method == :head
+
+        options.fetch(:automatic_content_encoding) { session.automatic_content_encoding } ||
+          header('Accept-Encoding', headers, session.headers).to_s.include?('gzip')
+      end
+
+      # A 204 or a 304 has no body, and the headers of a 304 describe the one stored elsewhere
+      def decoded?(status, head)
+        return false if status < 200 || status == 204 || status == 304
+
+        encoding = head['Content-Encoding'] or return false
+        !encoding.split(',').all? { |e| e.strip.casecmp?('identity') }
+      end
+
+      # Tagged with the charset the Content-Type names, as Net::HTTP does; binary for none or one Ruby
+      # does not know
+      def encoded_body(body, headers)
+        charset = headers['Content-Type'].to_s[CHARSET_RE, 1] or return body
+        body.dup.force_encoding(Encoding.find(charset))
+      rescue ArgumentError
+        body
+      end
+
+      # "HTTP/1.1 404 Not Found", or "HTTP/2 404" with no phrase
+      def reason_phrase(status_line)
+        status_line.to_s.split(' ', 3)[2]
+      end
+
+      # Patron::CertificateVerificationError is what a Session#cert_store raises
+      def ssl_error?(error)
+        error.is_a?(::Patron::CertificateVerificationError) ||
+          SSL_CURL_CODES.include?(error.curl_code) ||
+          (SEND_RECV_CURL_CODES.include?(error.curl_code) && error.message.match?(TLS_LAYER_ERROR_RE))
       end
     end
   end
